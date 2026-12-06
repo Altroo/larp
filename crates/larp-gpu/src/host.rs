@@ -2642,6 +2642,13 @@ pub(crate) fn is_uma_if_ready() -> bool {
     HOST.get().and_then(Option::as_ref).is_some_and(Host::is_uma)
 }
 
+/// Whether a host device has already been created and is an AMD card (never
+/// initializes D3D12 itself: `larp translate`, which makes none, takes
+/// `false`, as it does for the translator's other AMD forms).
+pub(crate) fn is_amd_if_ready() -> bool {
+    HOST.get().and_then(Option::as_ref).is_some_and(Host::is_amd)
+}
+
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
@@ -2850,7 +2857,11 @@ fn create() -> windows::core::Result<Host> {
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
-        larp_shader::emit::set_host_amd(is_amd);
+        // The translator's AMD forms (the BVH fences, `LARP_NO_LIVE_QUADS`,
+        // `LARP_HEAP_FIRST_LANE`, `LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`) were measured with AMD's Windows
+        // driver only: an AMD card under Wine (RADV) translates as it did on
+        // `linux-test`, which had none of them. `1` on each switch still asks.
+        larp_shader::emit::set_host_amd(is_amd && !on_wine());
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
@@ -2916,6 +2927,13 @@ fn create() -> windows::core::Result<Host> {
                             source = "wine-dxgi-apu";
                         }
                     }
+                }
+                _ if is_uma && !on_wine() => {
+                    // The UMA paths were measured under Wine/Proton only (Steam
+                    // Deck, Legion Go): native Windows keeps the paths it had
+                    // unless `LARP_UMA=1` asks for them.
+                    is_uma = false;
+                    source = "d3d12-uma-native-off";
                 }
                 _ => {}
             }
@@ -7368,10 +7386,18 @@ fn inline_small_copies(host: &Host) -> bool {
     asked.unwrap_or_else(|| host.is_uma())
 }
 
-/// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
+/// How often `sweep()` runs behind flights: every `SWEEP_SETTLE_MS` (5 s) when
+/// this is true, every second when it is false. `LARP_SWEEP_SETTLE=1` / `=0`
+/// say which; left unset it is 5 s on native Windows, as it always was there,
+/// and 1 s under Wine, where the shorter one was measured. Neither drains the
+/// GPU: what the sweep lets go of is retired behind its fence.
 fn sweep_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_SWEEP_SETTLE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("LARP_SWEEP_SETTLE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine(),
+    })
 }
 
 fn copy_runs_emit(
@@ -7808,19 +7834,25 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
-            let total_bytes: u64 = pieces
-                .iter()
-                .map(|c| c.len)
-                .chain(up.iter().map(|s| s.len))
-                .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
-                .sum();
-            let copy_queue_idle = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
-                && self.copy_sent.load(Ordering::Acquire)
-                    <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
+            // Summed and looked up only where small copies are inlined at all
+            // (UMA hosts): a discrete card pays nothing for the question.
+            let total_bytes = || -> u64 {
+                pieces
+                    .iter()
+                    .map(|c| c.len)
+                    .chain(up.iter().map(|s| s.len))
+                    .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
+                    .sum()
+            };
+            let copy_queue_idle = || {
+                !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
+                    && self.copy_sent.load(Ordering::Acquire)
+                        <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS]
+            };
             let can_inline = queue == crate::queues::GRAPHICS
                 && inline_small_copies(self)
-                && total_bytes <= INLINE_COPY_MAX_BYTES
-                && copy_queue_idle;
+                && total_bytes() <= INLINE_COPY_MAX_BYTES
+                && copy_queue_idle();
 
             if !pieces.is_empty() {
                 crate::sparse::send(self);

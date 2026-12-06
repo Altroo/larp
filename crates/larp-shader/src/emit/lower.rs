@@ -2288,8 +2288,8 @@ pub(super) fn host_is_amd() -> bool {
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
-/// is made).
-fn coherent_views_enabled() -> bool {
+/// is made). Part of the shader cache's key.
+pub fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
         Ok("0") => Some(false),

@@ -966,10 +966,26 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// The replacements written for RADV and run on the AMD builds (44b6a8d:
+/// the animation graph's formulas, and two water programs replaced without a
+/// translation): used under Wine and on an AMD card only. Another vendor's
+/// card on native Windows runs these programs as it always did.
+fn skip_off_radv_and_amd(hash: &str, stage: &str) -> bool {
+    if stage != "compute" || !matches!(hash, "0aa7934094794dbf" | "6871d6e4b3ac9a10" | "926c46bab3b86bd6") {
+        return false;
+    }
+    // (the device is not made for this: in a run it is there before any
+    // program is translated, and `larp translate` has none)
+    !crate::host::on_wine() && !crate::host::is_amd_if_ready()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if hash == "0aa7934094794dbf" && skip_off_radv_and_amd(hash, stage) {
+        return None;
+    }
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
@@ -1101,7 +1117,7 @@ pub fn untranslated(hash: &str, stage: &str) {
     let Some(file) = file(hash, stage) else {
         return;
     };
-    if file.interface.is_some() {
+    if file.interface.is_some() && !skip_off_radv_and_amd(hash, stage) {
         // Its interface from the layout was refused: said there.
         return;
     }
@@ -1131,6 +1147,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    if skip_off_radv_and_amd(hash, stage) {
+        return None;
+    }
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
