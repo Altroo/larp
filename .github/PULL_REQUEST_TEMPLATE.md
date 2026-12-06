@@ -22,8 +22,8 @@
 - **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
 
 ## Target Track & Risk Scope
-- [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
-- [ ] AMD-specific (vendor-gated or targets `amd-test`)
+- [ ] Safe for **Windows NVIDIA** (changes nothing there, or tested there)
+- [ ] AMD-specific (gated behind `is_amd()`)
 - [ ] Linux / Proton-specific (gated behind `on_wine()` or `linux/` scripts)
 
 ## Testing & Verification
