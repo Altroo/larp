@@ -1,0 +1,49 @@
+name: Measure disabled A/B diagnostics
+on:
+  push:
+    branches: [ci/2079-ab-cost]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'Altroo/larp'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify runner
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+      - name: Compare the same two Git trees
+        run: python .github/validation/2079/measure.py
+        env:
+          AB_BENCH_COPY: ${{ runner.temp }}/measure-ab.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measurement-executable
+          path: ${{ runner.temp }}/measure-ab.exe
+          retention-days: 1
+
+  wine:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: measurement-executable
+          path: ${{ runner.temp }}/ab
+      - name: Install 64-bit Wine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wine64
+      - name: Measure the same Windows executable under Wine
+        env:
+          WINEDEBUG: '-all'
+          WINEPREFIX: ${{ runner.temp }}/wine
+        run: |
+          lscpu | sed -n '/Model name/p'
+          /usr/lib/wine/wine64 --version
+          /usr/lib/wine/wine64 "${{ runner.temp }}/ab/measure-ab.exe"
