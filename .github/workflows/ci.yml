@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b11047ff7257609e6677f040531155a3d7340fab
+          ref: bad4d8426ea3b6b71a0587385aa4cbe88e00c45c
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -120,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b11047ff7257609e6677f040531155a3d7340fab
+          ref: bad4d8426ea3b6b71a0587385aa4cbe88e00c45c
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
