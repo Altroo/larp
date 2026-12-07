@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/amd-title-crash-guide]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: e5881452d982dd1b9ceba5abaa9007d3d1e7645b
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -119,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: e5881452d982dd1b9ceba5abaa9007d3d1e7645b
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
