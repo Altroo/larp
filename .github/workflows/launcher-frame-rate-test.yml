@@ -1,0 +1,44 @@
+name: Windows launcher frame-rate regression
+
+on:
+  push:
+    branches: [ci/2449-launcher-frame-rate]
+
+permissions:
+  contents: read
+
+jobs:
+  frame-rate:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e000e6af3f575be778e13bec4df08adf2ef0338d
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Report Windows PowerShell version
+        shell: powershell
+        run: $PSVersionTable.PSVersion.ToString()
+      - name: Verify all eight cases on the fix
+        run: python tools/release/test_launcher_frame_rate.py -v
+      - name: Confirm the four expected failures on the parent
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          folder = Path(os.environ["RUNNER_TEMP"]) / "unpatched-launcher"
+          subprocess.run(["git", "worktree", "add", "--detach", str(folder), "HEAD^"], check=True)
+          test = Path("tools/release/test_launcher_frame_rate.py")
+          shutil.copyfile(test, folder / test)
+          run = subprocess.run([sys.executable, str(test), "-v"], cwd=folder, capture_output=True, text=True)
+          print(run.stderr)
+          failed = set(re.findall(r"^FAIL: .*\(label='([^']+)'\)", run.stderr, re.MULTILINE))
+          expected = {"no options file", "missing key", "commented", "default"}
+          if run.returncode == 0 or failed != expected:
+              raise SystemExit(f"Unexpected baseline failures: {sorted(failed)}")
