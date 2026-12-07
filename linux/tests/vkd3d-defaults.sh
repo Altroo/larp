@@ -52,7 +52,8 @@ print_env() {  # print_env <proton> <gpu> [NAME=value...]: the --print-env lines
   local proton="$1" gpu="$2"
   shift 2
   env -u VKD3D_CONFIG -u VKD3D_SHADER_CACHE_PATH -u VKD3D_DISABLE_EXTENSIONS -u VKD3D_DEBUG -u LARP_DIAG \
-    -u LARP_PIPELINE_BLOBS LARP_LINUX_CONFIG=/dev/null LARP_HOME="$WORK/home" LARP_PRELOAD_THREADS=8 \
+    -u LARP_PIPELINE_BLOBS -u __GL_SHADER_DISK_CACHE_SIZE -u __GL_SHADER_DISK_CACHE_SKIP_CLEANUP \
+    LARP_LINUX_CONFIG=/dev/null LARP_HOME="$WORK/home" LARP_PRELOAD_THREADS=8 \
     LARP_NO_NIX_AUTO=1 PROTONPATH="$proton" "$@" \
     "$WORK/repo/linux/run.sh" --print-env --gpu "$gpu" "$WORK/game" 2>/dev/null
 }
@@ -64,6 +65,13 @@ out="$(print_env "$WORK/p32" nvidia)"
 check 'nvidia, 3.2: VKD3D_CONFIG' pipeline_library_app_cache,no_descriptor_heap "$(field VKD3D_CONFIG <<< "$out")"
 check 'nvidia, 3.2: cache path' 0 "$(field VKD3D_SHADER_CACHE_PATH <<< "$out")"
 check 'nvidia, 3.2: extensions' VK_NV_raw_access_chains "$(field VKD3D_DISABLE_EXTENSIONS <<< "$out")"
+
+# NVIDIA's GL/Vulkan shader cache: under 4 GiB (its .toc's 32-bit offsets), its cleanup left on (#1841).
+check 'nvidia: shader cache under 4 GiB' 4026531840 "$(field __GL_SHADER_DISK_CACHE_SIZE <<< "$out")"
+check 'nvidia: shader cache cleanup left on' '' "$(field __GL_SHADER_DISK_CACHE_SKIP_CLEANUP <<< "$out")"
+out="$(print_env "$WORK/p32" nvidia __GL_SHADER_DISK_CACHE_SIZE=1000 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1)"
+check 'nvidia: shader cache size set wins' 1000 "$(field __GL_SHADER_DISK_CACHE_SIZE <<< "$out")"
+check 'nvidia: SKIP_CLEANUP set wins' 1 "$(field __GL_SHADER_DISK_CACHE_SKIP_CLEANUP <<< "$out")"
 
 out="$(print_env "$WORK/p30" nvidia)"
 check 'nvidia, 3.0: cache path left' '' "$(field VKD3D_SHADER_CACHE_PATH <<< "$out")"

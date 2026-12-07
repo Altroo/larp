@@ -265,10 +265,11 @@ case "$GPU_VENDOR" in
     export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
     export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
-    export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
-    # The driver's cache holds about 1 GB by default, which this title fills
-    # in minutes, throwing out the pipelines of the run before: 20 GB.
-    export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-21474836480}"
+    # The driver's .toc indexes its .bin with 32-bit offsets: whatever is written
+    # past 4 GiB is never found again and is compiled at every launch (#1841).
+    # So 3.75 GiB, and the driver's own cleanup left on (no SKIP_CLEANUP), which
+    # also rebuilds a cache that already grew past the limit.
+    export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-4026531840}"
     export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
@@ -333,6 +334,8 @@ vkd3d-proton:                 ${VKD3D_VERSION:-unknown}
 VKD3D_CONFIG:                 ${VKD3D_CONFIG:-}
 VKD3D_SHADER_CACHE_PATH:      ${VKD3D_SHADER_CACHE_PATH:-}
 VKD3D_DISABLE_EXTENSIONS:     ${VKD3D_DISABLE_EXTENSIONS:-}
+__GL_SHADER_DISK_CACHE_SIZE:  ${__GL_SHADER_DISK_CACHE_SIZE:-}
+__GL_SHADER_DISK_CACHE_SKIP_CLEANUP: ${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-}
 WINEPREFIX:                   $WINEPREFIX
 LARP_LINUX_DATA:              $LARP_LINUX_DATA
 LARP_LINUX_CACHE:             $LARP_LINUX_CACHE

@@ -101,7 +101,7 @@ Once configured, you can start the game simply with:
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
 - `VKD3D_CONFIG` also gets `no_descriptor_heap`: vkd3d-proton's `VK_EXT_descriptor_heap` path faults the card on NVIDIA's driver (Xid 31, then Xid 13; [vkd3d-proton#3197](https://github.com/HansKristian-Work/vkd3d-proton/issues/3197)).
 - `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`: with that extension the driver and vkd3d-proton wrap a 32-bit buffer offset, a shader reads 4 GiB past its buffer (Xid 13, MMU fault in SM warps) and the title's watchdog ends the game.
-- `__GL_SHADER_DISK_CACHE_SIZE=21474836480` (20 GB): the driver's default of about 1 GB fills within minutes here, and the driver then evicts the previous session's shaders and compiles them again.
+- `__GL_SHADER_DISK_CACHE_SIZE=4026531840` (3.75 GiB), with `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP` left unset: the driver's `.toc` indexes its `.bin` with 32-bit offsets, so anything written past 4 GiB is never indexed and is compiled again at every launch. A larger size, or `SKIP_CLEANUP=1` (the cache then only grows, reaching 4 GiB in about 5 hours of play), brings those stalls back. A cache that already grew past 4 GiB is discarded and rebuilt by the driver on the next (cold) launch. Measurements in [#1841](https://github.com/larpcity/larp/issues/1841). Either variable set in the environment or `linux.env` still wins.
 
 ### Pipelines kept between launches (vkd3d-proton 3.2 and later)
 
