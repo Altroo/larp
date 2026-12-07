@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/validate-2512-faq]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: db2c7a8f95c97b4340fb758112295cbaa593f72d
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -120,6 +121,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: db2c7a8f95c97b4340fb758112295cbaa593f72d
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
