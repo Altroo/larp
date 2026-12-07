@@ -1742,8 +1742,8 @@ mod tests {
     }
 
     // The input store initializes once per process. Run the named test again
-    // with its own UTF-16 controls file and known environment defaults.
-    fn with_controls(ini: &str, check: impl FnOnce(&mut State, &std::path::Path)) {
+    // with its own controls file and known environment defaults.
+    fn with_controls(ini: &[u8], check: impl FnOnce(&mut State, &std::path::Path)) {
         const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test");
@@ -1753,9 +1753,7 @@ mod tests {
             let dir = scratch(std::process::id());
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("controls.ini");
-            let mut bytes = vec![0xff, 0xfe];
-            bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, ini).unwrap();
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture"])
                 .env(CHILD, std::process::id().to_string())
@@ -1786,7 +1784,9 @@ mod tests {
         use super::super::extra::{STARTS, selection, start};
         let untouched = "; Caméra\r\nfocus = F\r\n";
         let ini = format!("{untouched}profile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n");
-        with_controls(&ini, |s, path| {
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
+        with_controls(&bytes, |s, path| {
             let sens = start("sensitivity").unwrap();
             let before = selection(s, sens);
             assert_eq!(before.custom, Some(1.48));
@@ -1815,9 +1815,28 @@ mod tests {
     }
 
     #[test]
+    fn f10_reads_effective_values_and_updates_the_first_key_after_a_bom() {
+        use super::super::extra::{STARTS, selection, start};
+        let ini = "\u{FEFF}sensitivity = 2\r\nprofile = custom\r\ninvert_y = 1\r\nINVERT_Y = 0\r\nwheel_invert = 0\r\nwheel_invert =\r\n";
+        with_controls(ini.as_bytes(), |s, path| {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "0"), ("wheel_invert", "0"), ("vehicle_auto_center", "0")] {
+                let i = start(key).unwrap();
+                let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+                assert!(selection(s, i).selected(choice), "{key}");
+            }
+            let i = start("sensitivity").unwrap();
+            let choice = STARTS[i].values.iter().position(|&(v, _)| v == "3").unwrap();
+            set_to(s, Item::Start(i), choice);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert_eq!(saved.lines().next(), Some("\u{FEFF}sensitivity = 3.00"));
+            assert_eq!(saved.matches("sensitivity =").count(), 1);
+        });
+    }
+
+    #[test]
     fn f10_can_override_all_four_environment_defaults() {
         use super::super::extra::{STARTS, selection, start};
-        with_controls("profile = custom\r\njump = E\r\n", |s, path| {
+        with_controls(b"profile = custom\r\njump = E\r\n", |s, path| {
             for (key, initial, edit, saved) in [
                 ("sensitivity", "0.75", "2", "2.00"),
                 ("invert_y", "1", "0", "0"),
