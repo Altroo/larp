@@ -36,7 +36,11 @@ pub fn run(input: &Path, json: bool, fingerprint_only: bool) -> Result<()> {
     let loaded = load_input(input)?;
     let report = analyze(&loaded);
     if fingerprint_only {
-        println!("{}", report.fingerprint);
+        if let Some(fingerprint) = &report.fingerprint {
+            println!("{fingerprint}");
+        } else {
+            eprintln!("no crash fingerprint: no crash evidence in the input");
+        }
     } else if json {
         print!("{}", render_json(&report));
     } else {
@@ -53,7 +57,6 @@ enum Kind {
     Play,
     System,
     Crash,
-    Other,
     Config,
 }
 
@@ -65,7 +68,6 @@ struct Loaded {
     play: Vec<String>,
     system: Vec<String>,
     crashes: Vec<String>,
-    others: Vec<String>,
     configs: Vec<(String, String)>,
     warnings: Vec<String>,
 }
@@ -78,51 +80,40 @@ impl Loaded {
             play: Vec::new(),
             system: Vec::new(),
             crashes: Vec::new(),
-            others: Vec::new(),
             configs: Vec::new(),
             warnings: Vec::new(),
         }
     }
 
-    /// Adds one decoded entry, redacted and put where its name says it goes.
+    /// Adds one decoded entry if its name is one diagnose knows: a larp log
+    /// (`play.log`, `system.log`, `crashes.log`, or a `logs/*.log` from the
+    /// zip-logs layout) or one of the three settings files. Any other file,
+    /// including a different `.log`, is left out.
     fn add(&mut self, name: String, text: &str) {
-        let text = redact(&sanitize_text(text));
-        match classify(&name) {
-            Kind::Play => self.play.push(text),
-            Kind::System => self.system.push(text),
-            Kind::Crash => self.crashes.push(text),
-            Kind::Config => self.configs.push((name.clone(), text)),
-            Kind::Other => self.others.push(text),
-        }
-        self.files.push(name);
-    }
-
-    /// Adds a file named by the command line itself: its extension (or its
-    /// name) decides where it goes, but a `.txt` and an unknown file are
-    /// treated as logs rather than as settings.
-    fn add_one(&mut self, name: String, text: &str) {
-        let text = redact(&sanitize_text(text));
-        let kind = match classify(&name) {
-            Kind::Config if name.to_ascii_lowercase().ends_with(".ini") => Kind::Config,
-            Kind::Config => Kind::Other,
-            other => other,
+        let Some(kind) = classify(&name) else {
+            return;
         };
+        let text = redact(&sanitize_text(text));
         match kind {
             Kind::Play => self.play.push(text),
             Kind::System => self.system.push(text),
             Kind::Crash => self.crashes.push(text),
             Kind::Config => self.configs.push((name.clone(), text)),
-            Kind::Other => self.others.push(text),
         }
         self.files.push(name);
     }
 
     fn log_texts(&self) -> impl Iterator<Item = &String> {
+        self.play.iter().chain(&self.system).chain(&self.crashes)
+    }
+
+    fn log_count(&self) -> usize {
         self.play
             .iter()
             .chain(&self.system)
-            .chain(&self.others)
             .chain(&self.crashes)
+            .filter(|text| !text.trim().is_empty())
+            .count()
     }
 
     fn entry_count(&self) -> usize {
@@ -130,44 +121,38 @@ impl Loaded {
     }
 }
 
-fn classify(name: &str) -> Kind {
-    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+/// The known larp log names. `logs/*.log` is the zip-logs layout: the
+/// launchers name their redirected play output `larp-seriesx-kbm-<time>.log`
+/// and `zip-logs` keeps it under `logs/`. A `.log` anywhere else is not a
+/// crash source.
+fn larp_log_kind(name: &str) -> Option<Kind> {
+    let normalized = name.replace('\\', "/");
+    let file = normalized.rsplit('/').next().unwrap_or(&normalized);
     let lower = file.to_ascii_lowercase();
-    let extension = lower
-        .rsplit_once('.')
-        .map_or("", |(_, extension)| extension);
-    if lower.ends_with("crashes.log") {
-        Kind::Crash
-    } else if lower == "play.log" {
-        Kind::Play
-    } else if lower == "system.log" {
-        Kind::System
-    } else if lower == "stalls.log" {
-        Kind::Other
-    } else if extension == "log" {
-        Kind::Other
-    } else if extension == "ini" || extension == "txt" {
-        Kind::Config
-    } else if lower.contains("settings") || lower.contains("options") || lower.contains("controls")
-    {
-        Kind::Config
-    } else {
-        Kind::Other
+    match lower.as_str() {
+        "crashes.log" => Some(Kind::Crash),
+        "play.log" => Some(Kind::Play),
+        "system.log" => Some(Kind::System),
+        _ if lower.ends_with(".log")
+            && (normalized.starts_with("logs/") || normalized.contains("/logs/")) =>
+        {
+            Some(Kind::Play)
+        }
+        _ => None,
     }
 }
 
-fn is_candidate(name: &str) -> bool {
-    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let lower = file.to_ascii_lowercase();
-    let extension = lower
-        .rsplit_once('.')
-        .map_or("", |(_, extension)| extension);
-    matches!(extension, "log" | "ini" | "txt")
-        || lower.ends_with("crashes.log")
-        || lower.ends_with("stalls.log")
-        || lower.contains("settings")
-        || lower.contains("options")
-        || lower.contains("controls")
+fn is_settings(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    let file = normalized.rsplit('/').next().unwrap_or(&normalized);
+    matches!(
+        file.to_ascii_lowercase().as_str(),
+        "settings.ini" | "options.ini" | "controls.ini"
+    )
+}
+
+fn classify(name: &str) -> Option<Kind> {
+    larp_log_kind(name).or_else(|| is_settings(name).then_some(Kind::Config))
 }
 
 fn load_input(path: &Path) -> Result<Loaded> {
@@ -188,7 +173,7 @@ fn load_input(path: &Path) -> Result<Loaded> {
             }
             load_zip(&mut loaded, &bytes)?;
         } else {
-            loaded.add_one(name, &decode_text(&bytes));
+            loaded.add(name, &decode_text(&bytes));
         }
         Ok(loaded)
     } else {
@@ -204,15 +189,22 @@ fn load_folder(root: &Path) -> Result<Loaded> {
         .into_iter()
         .filter_map(|entry| entry.ok())
     {
-        if entry.file_type().is_file() && is_candidate(&entry.file_name().to_string_lossy()) {
-            paths.push(entry.into_path());
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if classify(&relative).is_some() {
+            paths.push((entry.into_path(), relative));
         }
     }
-    paths.sort();
+    paths.sort_by(|left, right| left.1.cmp(&right.1));
 
     let mut loaded = Loaded::new("directory");
     let mut total = 0u64;
-    for path in paths {
+    for (path, relative) in paths {
         if loaded.entry_count() >= MAX_ENTRIES {
             loaded.warnings.push(format!(
                 "only the first {MAX_ENTRIES} log and settings files were read"
@@ -231,15 +223,6 @@ fn load_folder(root: &Path) -> Result<Loaded> {
             continue;
         }
         total = total.saturating_add(metadata.len());
-        let relative = path
-            .strip_prefix(root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| {
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
         match read_limited(&path, MAX_FILE_BYTES) {
             Ok(bytes) => loaded.add(relative, &decode_text(&bytes)),
             Err(error) => loaded.warnings.push(format!("{error:#}")),
@@ -272,6 +255,9 @@ fn load_zip(loaded: &mut Loaded, bytes: &[u8]) -> Result<()> {
     loaded.warnings.append(&mut warnings);
     let mut total = 0u64;
     for (name, data) in entries {
+        if classify(&name).is_none() {
+            continue;
+        }
         if loaded.entry_count() >= MAX_ENTRIES {
             loaded.warnings.push(format!(
                 "only the first {MAX_ENTRIES} entries of the ZIP were read"
@@ -286,9 +272,7 @@ fn load_zip(loaded: &mut Loaded, bytes: &[u8]) -> Result<()> {
             continue;
         }
         total = total.saturating_add(data.len() as u64);
-        if is_candidate(&name) || name.to_ascii_lowercase().ends_with(".zip") {
-            loaded.add(name, &decode_text(&data));
-        }
+        loaded.add(name, &decode_text(&data));
     }
     Ok(())
 }
@@ -436,6 +420,9 @@ struct Signals {
     cache: bool,
     shader_replace: bool,
     dxr: bool,
+    /// A line that reports a crash directly (`unhandled exception`, a panic,
+    /// `crash at`), even when it has no code or module.
+    crash_line: bool,
 }
 
 #[derive(Clone)]
@@ -488,10 +475,13 @@ struct Report {
     signature: String,
     notable: Vec<String>,
     signals: Signals,
+    /// Whether the input has any crash evidence at all. Without it there is
+    /// no signature, no cause and no fingerprint.
+    crash_evidence: bool,
     causes: Vec<Cause>,
     missing: Vec<String>,
     warnings: Vec<String>,
-    fingerprint: String,
+    fingerprint: Option<String>,
 }
 
 struct Cause {
@@ -529,7 +519,8 @@ fn analyze(loaded: &Loaded) -> Report {
     parsed.notable.truncate(MAX_NOTABLE);
 
     let signature = signature_of(&parsed);
-    let fingerprint = fingerprint_of(&parsed);
+    let crash_evidence = has_crash_evidence(&parsed);
+    let fingerprint = crash_evidence.then(|| fingerprint_of(&parsed));
     let causes = causes_of(&parsed);
     let missing = missing_info(loaded, &parsed);
 
@@ -557,6 +548,7 @@ fn analyze(loaded: &Loaded) -> Report {
         signature,
         notable: parsed.notable,
         signals: parsed.signals,
+        crash_evidence,
         causes,
         missing,
         warnings: loaded.warnings.clone(),
@@ -607,7 +599,10 @@ fn parse_line(full: &str, message: &str, parsed: &mut Parsed) {
     if low.contains("unhandled exception")
         || low.contains("first-chance exception")
         || low.contains("crash at")
+        || low.contains("larp: panic")
+        || low.contains("panic on thread")
     {
+        parsed.signals.crash_line = true;
         if let Some(frame) = parse_frame(full) {
             parsed.fault = Some(frame);
             parsed.frames.clear();
@@ -1253,7 +1248,7 @@ struct Advice {
 }
 
 const DOC: &str =
-    "https://github.com/gamingwithhomie/larp/blob/main/docs/troubleshooting-and-crashes.md";
+    "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
 
 const DEVICE_REMOVED: Advice = Advice {
     id: "device-removed",
@@ -1574,22 +1569,32 @@ fn signature_of(parsed: &Parsed) -> String {
         parts.push(fault.text());
     }
     if parts.is_empty() {
-        if let Some(first) = parsed.notable.first() {
-            parts.push(first.clone());
-        } else {
-            parts.push("no crash signature".to_owned());
-        }
+        parts.push("no crash signature".to_owned());
     }
     parts.join(", ")
 }
 
+/// Exit code, exception code, faulting module/offset, DRED/device-removed,
+/// or a crash line: the evidence a fingerprint needs. An empty `crashes.log`
+/// (or a settings-only input) has none.
+fn has_crash_evidence(parsed: &Parsed) -> bool {
+    parsed.exit_code.is_some()
+        || parsed.exception_code.is_some()
+        || parsed.fault.is_some()
+        || parsed.signals.device_removed
+        || parsed.signals.device_hung
+        || parsed.signals.dred
+        || parsed.signals.crash_line
+}
+
 fn missing_info(loaded: &Loaded, parsed: &Parsed) -> Vec<String> {
     let mut missing = Vec::new();
-    if loaded.files.is_empty() {
-        missing.push("No readable logs or settings were found in the input.".to_owned());
-        return missing;
+    if loaded.log_count() == 0 {
+        missing.push(
+            "No larp logs found (expected `play.log`, `system.log` or `crashes.log`).".to_owned(),
+        );
     }
-    if loaded.play.is_empty() && loaded.system.is_empty() && loaded.others.is_empty() {
+    if loaded.log_count() > 0 && loaded.play.is_empty() && loaded.system.is_empty() {
         missing.push(
             "No `play.log`/`system.log`: build, console, GPU and driver lines may be absent."
                 .to_owned(),
@@ -1605,9 +1610,9 @@ fn missing_info(loaded: &Loaded, parsed: &Parsed) -> Vec<String> {
     if loaded.configs.is_empty() {
         missing.push("No `settings.ini`, `options.ini` or `controls.ini`: ask for the Larp folder's INI files.".to_owned());
     }
-    if parsed.exit_code.is_none() && parsed.exception_code.is_none() && parsed.fault.is_none() {
+    if !has_crash_evidence(parsed) {
         missing.push(
-            "No exit code, exception or crash signature: reproduce the failure, then run `larp.exe zip-logs`.".to_owned(),
+            "No exit code, exception, fault or crash line: reproduce the failure, then run `larp.exe zip-logs`.".to_owned(),
         );
     }
     if parsed.cpu.is_none() || parsed.ram.is_none() || parsed.os.is_none() {
@@ -1622,7 +1627,9 @@ fn missing_info(loaded: &Loaded, parsed: &Parsed) -> Vec<String> {
 fn render_markdown(report: &Report) -> String {
     let mut out = String::new();
     out.push_str("## Larp diagnosis\n\n");
-    out.push_str(&format!("fingerprint {}\n\n", report.fingerprint));
+    if let Some(fingerprint) = &report.fingerprint {
+        out.push_str(&format!("fingerprint {fingerprint}\n\n"));
+    }
 
     if let Some(build) = build_line(report) {
         out.push_str(&format!("- **Build:** {build}\n"));
@@ -1664,7 +1671,9 @@ fn render_markdown(report: &Report) -> String {
             .collect();
         out.push_str(&format!("- **Frames:** {}\n", frames.join(", ")));
     }
-    out.push_str(&format!("- **Signature:** {}\n", report.signature));
+    if report.crash_evidence {
+        out.push_str(&format!("- **Signature:** {}\n", report.signature));
+    }
 
     for cause in report.causes.iter().take(MAX_CAUSES) {
         out.push_str(&format!("\n### Likely cause: {}\n\n", cause.advice.title));
@@ -1686,13 +1695,22 @@ fn render_markdown(report: &Report) -> String {
         ));
     }
     if report.causes.is_empty() {
-        out.push_str("\n### No known cause matched\n\n");
-        out.push_str(
-            "This crash is not in the troubleshooting guide yet. Attach the whole `zip-logs` archive, \
-             the GPU model and driver, and the CPU/RAM/OS. For a device removal, run once with \
-             `set LARP_D3D12_DRED=1` and attach that `play.log`.\n",
-        );
-        out.push_str(&format!("\nDocs: [Troubleshooting]({DOC})\n"));
+        if report.crash_evidence {
+            out.push_str("\n### No known cause matched\n\n");
+            out.push_str(
+                "This crash is not in the troubleshooting guide yet. Attach the whole `zip-logs` archive, \
+                 the GPU model and driver, and the CPU/RAM/OS. For a device removal, run once with \
+                 `set LARP_D3D12_DRED=1` and attach that `play.log`.\n",
+            );
+            out.push_str(&format!("\nDocs: [Troubleshooting]({DOC})\n"));
+        } else {
+            out.push_str("\n### No crash evidence found\n\n");
+            out.push_str(
+                "No exit code, exception, faulting module/offset, DRED/device-removed line, or crash line \
+                 was found, so there is no signature or fingerprint. If the run failed, reproduce it and \
+                 attach `play.log` and `crashes.log` from `larp.exe zip-logs`.\n",
+            );
+        }
     }
 
     if !report.missing.is_empty() {
@@ -1756,6 +1774,7 @@ fn render_json(report: &Report) -> String {
         ("cache", Json::Bool(report.signals.cache)),
         ("shader_replace", Json::Bool(report.signals.shader_replace)),
         ("dxr", Json::Bool(report.signals.dxr)),
+        ("crash_line", Json::Bool(report.signals.crash_line)),
     ]);
     let fault = report.fault.as_ref().map_or(Json::Null, |fault| {
         Json::Obj(vec![
@@ -1764,6 +1783,7 @@ fn render_json(report: &Report) -> String {
         ])
     });
     let crash = Json::Obj(vec![
+        ("evidence", Json::Bool(report.crash_evidence)),
         ("signature", Json::Str(report.signature.clone())),
         ("exit_code", report.exit_code.map_or(Json::Null, Json::Int)),
         (
@@ -1840,7 +1860,9 @@ fn render_json(report: &Report) -> String {
                     .collect(),
             ),
         ),
-        ("fingerprint", Json::Str(report.fingerprint.clone())),
+        ("fingerprint", report.fingerprint.as_ref().map_or(Json::Null, |fingerprint| {
+            Json::Str(fingerprint.clone())
+        })),
         (
             "system",
             Json::Obj(vec![
@@ -2202,7 +2224,8 @@ mod tests {
             ("crashes.log", &b),
         ]));
         assert_eq!(a.fingerprint, b.fingerprint);
-        assert_eq!(a.fingerprint.len(), 16);
+        let fingerprint = a.fingerprint.as_deref().expect("a crash fingerprint");
+        assert_eq!(fingerprint.len(), 16);
 
         let c = analyze(&sample("0xC0000005", -1073741819, "0x3e42542"));
         assert_ne!(a.fingerprint, c.fingerprint);
@@ -2229,15 +2252,16 @@ mod tests {
             empty
                 .missing
                 .iter()
-                .any(|item| item.contains("No readable"))
+                .any(|item| item.contains("No larp logs found"))
         );
+        assert!(empty.fingerprint.is_none());
 
         let settings = analyze(&loaded(&[("settings.ini", "[menu]\nconsole = series-x\n")]));
         assert!(
             settings
                 .missing
                 .iter()
-                .any(|item| item.contains("No `play.log`"))
+                .any(|item| item.contains("No larp logs found"))
         );
         assert!(settings.missing.iter().any(|item| item.contains("No GPU")));
         assert!(
@@ -2257,6 +2281,74 @@ mod tests {
     }
 
     #[test]
+    fn only_unknown_logs_are_not_crash_sources() {
+        let dir = scratch("unknown-logs");
+        std::fs::write(
+            dir.join("leonida.log"),
+            "setting = value\nexit code: -1073741819\nbuild 9.9.9 (deadbeefdeadbeef)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("supervisor.log"), "larp: unhandled exception 0xC0000005\n")
+            .unwrap();
+        let report = analyze(&load_input(&dir).expect("the folder read"));
+        assert!(report.files.is_empty(), "{:?}", report.files);
+        assert_eq!(report.signature, "no crash signature");
+        assert!(report.fingerprint.is_none());
+        assert!(
+            report
+                .missing
+                .iter()
+                .any(|item| item.contains("No larp logs found"))
+        );
+        let markdown = render_markdown(&report);
+        assert!(markdown.contains("No larp logs found"));
+        assert!(!markdown.lines().any(|line| line.starts_with("fingerprint ")));
+        assert!(!markdown.contains("- **Signature:**"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_crashes_log_has_no_fingerprint() {
+        let report = analyze(&loaded(&[("data/7952987A/crashes.log", "")]));
+        assert!(report.fingerprint.is_none());
+        assert!(!report.crash_evidence);
+        assert_eq!(report.signature, "no crash signature");
+        assert!(
+            report
+                .missing
+                .iter()
+                .any(|item| item.contains("No larp logs found"))
+        );
+        let markdown = render_markdown(&report);
+        assert!(!markdown.lines().any(|line| line.starts_with("fingerprint ")));
+        assert!(markdown.contains("No crash evidence found"));
+        let json = render_json(&report);
+        assert!(json.contains("\"fingerprint\": null"));
+        assert!(json.contains("\"evidence\": false"));
+    }
+
+    #[test]
+    fn a_real_play_log_still_produces_a_crash_report() {
+        let report = analyze(&loaded(&[
+            ("logs/play.log", &play(-2005270523, "")),
+            (
+                "data/7952987A/crashes.log",
+                &crash("0x887A0005", "0x19f4f58"),
+            ),
+        ]));
+        assert!(report.crash_evidence);
+        assert_eq!(
+            report.fingerprint.as_deref().map(str::len),
+            Some(16),
+            "{:?}",
+            report.fingerprint
+        );
+        assert!(cause_ids(&report).contains(&"device-removed"));
+        assert!(report.signature.contains("0x887A0005"));
+        assert!(report.signature.contains("-2005270523"));
+    }
+
+    #[test]
     fn launcher_and_profile_come_from_the_log_name() {
         let report = analyze(&loaded(&[(
             "logs/larp-seriesx-kbm-20251206-120000.log",
@@ -2272,8 +2364,9 @@ mod tests {
     #[test]
     fn markdown_and_json_carry_the_fingerprint() {
         let report = analyze(&sample("0x887A0005", -2005270523, "0x1234"));
+        let fingerprint = report.fingerprint.as_deref().expect("a crash fingerprint");
         let markdown = render_markdown(&report);
-        assert!(markdown.contains(&format!("fingerprint {}", report.fingerprint)));
+        assert!(markdown.contains(&format!("fingerprint {fingerprint}")));
         assert!(markdown.contains("Likely cause"));
         assert!(markdown.contains("Troubleshooting"));
         assert!(!markdown.contains("alice"));
@@ -2281,7 +2374,7 @@ mod tests {
         let json = render_json(&report);
         assert!(json.starts_with('{'));
         assert!(json.ends_with("}\n"));
-        assert!(json.contains(&format!("\"fingerprint\": \"{}\"", report.fingerprint)));
+        assert!(json.contains(&format!("\"fingerprint\": \"{fingerprint}\"")));
         assert!(json.contains("\"device_removed\": false"));
         assert!(json.contains("\"schema\": 1"));
     }
