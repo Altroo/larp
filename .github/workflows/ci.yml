@@ -72,6 +72,9 @@ jobs:
           fi
           echo "No forbidden binaries found in PR diff."
 
+      - name: Test guardrail PR selection
+        run: node --test .github/tests/pr-guardrails-association.test.cjs
+
       - name: Supply-chain and Trojan-Source security guard
         run: |
           python3 - <<'PY'
