@@ -205,22 +205,22 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "sprint",
         aliases: &["a"],
-        label: "Sprint / Handbrake (A)",
-        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.",
+        label: "Xbox A",
+        about: "Default pad layout: jump on foot, handbrake in vehicles, confirm in menus.",
         default_text: "Shift",
     },
     ControlMeta {
         key: "jump",
         aliases: &["x"],
-        label: "Jump / Melee (X)",
-        about: "Xbox X: jump/climb/melee on foot, switch weapon in vehicles.",
+        label: "Xbox X",
+        about: "Sends Xbox X. Its action depends on context, such as melee when unarmed or switching weapons in a vehicle.",
         default_text: "Space",
     },
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Reload / Cancel (B)",
-        about: "Xbox B: reload weapon, melee/cancel, back in menus.",
+        label: "Xbox B",
+        about: "Default pad layout: crouch on foot, back in menus.",
         default_text: "R",
     },
     ControlMeta {
@@ -254,8 +254,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "crouch",
         aliases: &["ls"],
-        label: "Crouch / Horn (LS)",
-        about: "Left stick click: crouch/stealth on foot, horn in vehicles.",
+        label: "Left stick click (LS)",
+        about: "Default pad layout: sprint on foot, horn in vehicles.",
         default_text: "Ctrl",
     },
     ControlMeta {
@@ -3073,6 +3073,32 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+    }
+
+    #[test]
+    fn f10_button_labels_match_on_foot_bindings_in_both_presets() {
+        let modern = build_bindings(&HashMap::new());
+        let classic_keys = preset_map(Profile::Classic);
+        let classic = build_bindings(&classic_keys);
+        for (label, modern_key, classic_key, button) in [
+            ("Xbox A", 0x10, 0x20, A),
+            ("Xbox X", 0x20, b'B', X),
+            ("Xbox B", b'R', 0x11, B),
+            ("Left stick click (LS)", 0x11, 0x10, LEFT_STICK),
+        ] {
+            let row = CONTROLS.iter().find(|row| row.label == label).expect(label);
+            assert_eq!(parse_vk(row.default_text), Some(modern_key), "{label}");
+            assert!(
+                classic_keys[row.key]
+                    .split(',')
+                    .any(|key| parse_vk(key.trim()) == Some(classic_key)),
+                "{label}"
+            );
+            for (bindings, vk) in [(&modern, modern_key), (&classic, classic_key)] {
+                let pressed = eval_buttons(bindings, &[ks(vk)], 0, false, false, false);
+                assert_eq!(pressed, button, "{label}");
+            }
+        }
     }
 
     #[test]

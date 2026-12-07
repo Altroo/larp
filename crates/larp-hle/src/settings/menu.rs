@@ -789,7 +789,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             }),
             2 => mouse::reset_standard_fps().map(|p| {
                 format!(
-                    "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
+                    "Applied Standard FPS preset (Shift = LS, Ctrl = A; {}).",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -1099,7 +1099,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Reset to Standard PC defaults or apply Standard FPS preset (Shift = LS, Ctrl = A).",
         ),
     }
 }
