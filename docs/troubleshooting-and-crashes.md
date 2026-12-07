@@ -177,3 +177,9 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    - The `larp-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+To turn the bundle into a report first, run `diagnose` on it:
+```powershell
+& "C:\path\to\Larp\bin\larp.exe" diagnose "C:\path\to\Larp\logs\larp-logs-<timestamp>.zip"
+```
+Paste the Markdown output into the issue. The `fingerprint <hex>` line groups identical crashes; `--json` gives the same report for tooling and `--fingerprint` prints only the hash. The report reads a `zip-logs` ZIP, a single `play.log`/`system.log`/`crashes.log`, or a folder of logs, and redacts `C:\Users\<name>` and `/home/<name>` paths.
