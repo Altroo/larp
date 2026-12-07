@@ -120,7 +120,7 @@ Notes:
 
 If Steam's desktop layout sends keyboard or mouse input, you can use the controller directly through SDL for the sticks, d-pad and face buttons. Exit Steam, install the Windows x64 SDL3 DLL as described above, connect the controller and start your usual Series S or Series X launcher. SDL 3.4.22 was tested with the wireless puck.
 
-In `Larp\logs\play.log`, look for `host pads: from SDL` followed by `host pads: connected: <pad name>`. The first line identifies the SDL version and DLL path. The second confirms LARP opened the controller.
+In `Larp\logs\play.log`, `host pads: from SDL` identifies the SDL version and DLL path, and `host pads: connected: <pad name>` confirms LARP opened the controller. The messages can appear in either order.
 
 ### Nintendo Layout: Buttons by Printed Letter Instead of Position
 
