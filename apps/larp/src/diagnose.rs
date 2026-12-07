@@ -26,8 +26,8 @@ const MAX_ENTRIES: usize = 500;
 /// Most notable lines and stack frames kept for the report.
 const MAX_NOTABLE: usize = 12;
 const MAX_FRAMES: usize = 3;
-/// Most causes printed in Markdown (all are in `--json`).
-const MAX_CAUSES: usize = 3;
+/// Most other signals printed in Markdown (all are in `--json`).
+const MAX_OTHER_SIGNALS: usize = 5;
 /// The narrowest stable-format version: a change to what is hashed should
 /// change every fingerprint, so it is in the hash's own input.
 const FINGERPRINT_VERSION: &str = "larp-diagnose-fingerprint-1";
@@ -1359,15 +1359,14 @@ const ABORT: Advice = Advice {
 
 const BREAKPOINT: Advice = Advice {
     id: "breakpoint",
-    title: "Engine breakpoint (`0x80000003`)",
-    cause: "The game hit one of its own `int3` assertions. The `+0x...` offset in `crashes.log` names which assertion; the guide maps the common ones to missing game files, an unsupported resolution, or the 30-second watchdog.",
+    title: "Unmapped breakpoint (`0x80000003`)",
+    cause: "The game hit one of its own `int3` assertions at an offset that is not in the known table. This is an unmapped breakpoint: the offset alone does not name the cause.",
     steps: &[
-        "Open `data\\7952987A\\crashes.log` and read the `+0x...` offset of frame `#0`.",
-        "Compare it with the offset table in Troubleshooting §3 (the report below links there).",
-        "If the offset is not listed, attach the `zip-logs` output with the exact offset and what you were doing.",
-        "Also delete `Larp\\cache` and verify `game-dir.txt` points at a complete game folder.",
+        "Open `data\\7952987A\\crashes.log` and read the exact `+0x...` offset of frame `#0`.",
+        "Attach the full `zip-logs` archive and that offset, with what you were doing when it crashed.",
+        "Do not assume a known cause from a nearby offset; the unmapped breakpoint needs its own report.",
     ],
-    confidence: "high",
+    confidence: "medium",
     doc: DOC,
     doc_label: "Troubleshooting §3 — breakpoint offsets",
 };
@@ -1522,50 +1521,93 @@ const STALL: Advice = Advice {
 };
 
 fn causes_of(parsed: &Parsed) -> Vec<Cause> {
-    let mut out = Vec::new();
-    let mut offset_hit = false;
-    if let Some(fault) = &parsed.fault {
-        if let Some(advice) = advice_for_offset(fault) {
-            push_cause(&mut out, advice, advice.confidence);
-            offset_hit = true;
-        }
-    }
-    if let Some(code) = parsed
+    let offset_advice = parsed.fault.as_ref().and_then(advice_for_offset);
+    let code = parsed
         .exception_code
-        .or(parsed.exit_code.map(|code| code as u32))
-    {
-        if let Some(advice) = advice_for_code(code) {
-            if !offset_hit {
-                push_cause(&mut out, advice, advice.confidence);
-            }
-        }
+        .or(parsed.exit_code.map(|code| code as u32));
+    let code_advice = code.and_then(advice_for_code);
+    let scanned = parsed.codes.iter().find_map(|code| {
+        u32::from_str_radix(code.trim_start_matches("0x"), 16)
+            .ok()
+            .and_then(advice_for_code)
+    });
+
+    // Strongest evidence first: a mapped fault offset, then the exception or
+    // exit code, then any known code on a crash line, then device and
+    // workaround signals.
+    let primary = offset_advice
+        .or(code_advice)
+        .or(scanned)
+        .or_else(|| parsed.signals.device_removed.then_some(&DEVICE_REMOVED))
+        .or_else(|| parsed.signals.device_hung.then_some(&DEVICE_HUNG))
+        .or_else(|| parsed.signals.shader_replace.then_some(&SHADER_REPLACE))
+        .or_else(|| parsed.signals.cache.then_some(&CACHE))
+        .or_else(|| parsed.signals.dxr.then_some(&DXR))
+        .or_else(|| {
+            (parsed.signals.stall || parsed.signals.card_wait).then_some(&STALL)
+        });
+    let Some(primary) = primary else {
+        return Vec::new();
+    };
+    // A device removal found only as a line is a signal, not as strong as a
+    // parsed code.
+    let signal_only = offset_advice.is_none() && code_advice.is_none() && scanned.is_none();
+    let confidence = if signal_only && matches!(primary.id, "device-removed" | "device-hung") {
+        "medium"
+    } else {
+        primary.confidence
+    };
+    let mut out = vec![Cause {
+        advice: primary,
+        confidence,
+    }];
+    // A specific mapped offset already explains the breakpoint; its generic
+    // entry is a duplicate and never appears with it.
+    let suppress_breakpoint = offset_advice.is_some();
+
+    if let Some(advice) = code_advice {
+        push_other(&mut out, advice, suppress_breakpoint);
     }
     for code in &parsed.codes {
         if let Some(value) = u32::from_str_radix(code.trim_start_matches("0x"), 16).ok()
             && let Some(advice) = advice_for_code(value)
         {
-            push_cause(&mut out, advice, advice.confidence);
+            push_other(&mut out, advice, suppress_breakpoint);
         }
     }
     if parsed.signals.device_removed {
-        push_cause(&mut out, &DEVICE_REMOVED, "medium");
+        push_other(&mut out, &DEVICE_REMOVED, suppress_breakpoint);
     }
     if parsed.signals.device_hung {
-        push_cause(&mut out, &DEVICE_HUNG, "medium");
+        push_other(&mut out, &DEVICE_HUNG, suppress_breakpoint);
     }
     if parsed.signals.shader_replace {
-        push_cause(&mut out, &SHADER_REPLACE, SHADER_REPLACE.confidence);
+        push_other(&mut out, &SHADER_REPLACE, suppress_breakpoint);
     }
     if parsed.signals.cache {
-        push_cause(&mut out, &CACHE, CACHE.confidence);
+        push_other(&mut out, &CACHE, suppress_breakpoint);
     }
     if parsed.signals.dxr {
-        push_cause(&mut out, &DXR, DXR.confidence);
+        push_other(&mut out, &DXR, suppress_breakpoint);
     }
     if parsed.signals.stall || parsed.signals.card_wait {
-        push_cause(&mut out, &STALL, STALL.confidence);
+        push_other(&mut out, &STALL, suppress_breakpoint);
     }
     out
+}
+
+/// Adds a non-primary signal with a lower confidence. The generic breakpoint
+/// is left out when a specific offset already explained the breakpoint.
+fn push_other(out: &mut Vec<Cause>, advice: &'static Advice, suppress_breakpoint: bool) {
+    if suppress_breakpoint && advice.id == BREAKPOINT.id {
+        return;
+    }
+    let confidence = if advice.confidence == "high" {
+        "medium"
+    } else {
+        "low"
+    };
+    push_cause(out, advice, confidence);
 }
 
 fn push_cause(out: &mut Vec<Cause>, advice: &'static Advice, confidence: &'static str) {
@@ -1723,24 +1765,41 @@ fn render_markdown(report: &Report) -> String {
         out.push_str(&format!("- **Signature:** {}\n", report.signature));
     }
 
-    for cause in report.causes.iter().take(MAX_CAUSES) {
-        out.push_str(&format!("\n### Likely cause: {}\n\n", cause.advice.title));
-        out.push_str(&format!("**Confidence:** {}\n\n", cause.confidence));
-        out.push_str(cause.advice.cause);
+    if let Some(primary) = report.causes.first() {
+        out.push_str(&format!(
+            "\n### Primary cause: {}\n\n",
+            primary.advice.title
+        ));
+        out.push_str(&format!("**Confidence:** {}\n\n", primary.confidence));
+        out.push_str(primary.advice.cause);
         out.push_str("\n\n**Next steps:**\n\n");
-        for (index, step) in cause.advice.steps.iter().enumerate() {
+        for (index, step) in primary.advice.steps.iter().enumerate() {
             out.push_str(&format!("{}. {step}\n", index + 1));
         }
         out.push_str(&format!(
             "\nDocs: [{}]({})\n",
-            cause.advice.doc_label, cause.advice.doc
+            primary.advice.doc_label, primary.advice.doc
         ));
-    }
-    if report.causes.len() > MAX_CAUSES {
-        out.push_str(&format!(
-            "\n{} more possible cause(s) are in the JSON (`--json`).\n",
-            report.causes.len() - MAX_CAUSES
-        ));
+
+        let others = &report.causes[1..];
+        if !others.is_empty() {
+            out.push_str("\n### Other signals in these logs\n\n");
+            out.push_str("These were detected too, but they are not the primary cause.\n\n");
+            for other in others.iter().take(MAX_OTHER_SIGNALS) {
+                out.push_str(&format!(
+                    "- **{}** (confidence {}): {}\n",
+                    other.advice.title,
+                    other.confidence,
+                    first_sentence(&other.advice.cause)
+                ));
+            }
+            if others.len() > MAX_OTHER_SIGNALS {
+                out.push_str(&format!(
+                    "\n{} more signal(s) are in the JSON (`--json`).\n",
+                    others.len() - MAX_OTHER_SIGNALS
+                ));
+            }
+        }
     }
     if report.causes.is_empty() {
         if report.crash_evidence {
@@ -1782,6 +1841,12 @@ fn render_markdown(report: &Report) -> String {
         }
     }
     out
+}
+
+fn first_sentence(text: &str) -> &str {
+    let text = text.trim();
+    text.find(". ")
+        .map_or(text, |at| &text[..=at])
 }
 
 fn build_line(report: &Report) -> Option<String> {
@@ -1876,9 +1941,14 @@ fn render_json(report: &Report) -> String {
         report
             .causes
             .iter()
-            .map(|cause| {
+            .enumerate()
+            .map(|(index, cause)| {
                 Json::Obj(vec![
                     ("id", Json::Str(cause.advice.id.to_owned())),
+                    (
+                        "role",
+                        Json::Str(if index == 0 { "primary" } else { "other" }.to_owned()),
+                    ),
                     ("title", Json::Str(cause.advice.title.to_owned())),
                     ("confidence", Json::Str(cause.confidence.to_owned())),
                     ("cause", Json::Str(cause.advice.cause.to_owned())),
@@ -2140,12 +2210,56 @@ mod tests {
 
     #[test]
     fn breakpoint_without_a_known_offset_gets_the_general_entry() {
-        let report = analyze(&sample("0x80000003", -2147483645, "0x1111111"));
+        for offset in ["0x1111111", "0x2279daa", "0x4da6315"] {
+            let report = analyze(&sample("0x80000003", -2147483645, offset));
+            assert_eq!(
+                cause_ids(&report),
+                vec!["breakpoint"],
+                "{offset}: {:?}",
+                cause_ids(&report)
+            );
+            assert!(
+                report.causes[0].advice.cause.contains("unmapped breakpoint"),
+                "{offset}: {}",
+                report.causes[0].advice.cause
+            );
+        }
+    }
+
+    #[test]
+    fn a_mapped_breakpoint_with_device_removed_has_one_primary_cause() {
+        let report = analyze(&loaded(&[
+            (
+                "logs/play.log",
+                &play(
+                    -2147483645,
+                    "2026-12-06T12:00:01.000000Z ERROR larp_gpu::host: host GPU: submission failed; device removed: 0x887A0005",
+                ),
+            ),
+            (
+                "data/7952987A/crashes.log",
+                &crash("0x80000003", "0x247af2d"),
+            ),
+        ]));
+        let ids = cause_ids(&report);
+        assert_eq!(ids.first().copied(), Some("resolution-breakpoint"), "{ids:?}");
+        assert!(ids.contains(&"device-removed"), "{ids:?}");
+        assert!(!ids.contains(&"breakpoint"), "{ids:?}");
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(report.causes[1].confidence, "medium");
+
+        let markdown = render_markdown(&report);
+        assert_eq!(markdown.matches("### Primary cause:").count(), 1, "{markdown}");
         assert!(
-            cause_ids(&report).contains(&"breakpoint"),
-            "{:?}",
-            cause_ids(&report)
+            markdown.contains("### Other signals in these logs"),
+            "{markdown}"
         );
+        assert!(!markdown.contains("### Likely cause"), "{markdown}");
+        assert!(!markdown.contains("Unmapped breakpoint"), "{markdown}");
+
+        let json = render_json(&report);
+        assert!(json.contains("\"role\": \"primary\""), "{json}");
+        assert!(json.contains("\"role\": \"other\""), "{json}");
     }
 
     #[test]
@@ -2474,7 +2588,7 @@ mod tests {
         let fingerprint = report.fingerprint.as_deref().expect("a crash fingerprint");
         let markdown = render_markdown(&report);
         assert!(markdown.contains(&format!("fingerprint {fingerprint}")));
-        assert!(markdown.contains("Likely cause"));
+        assert!(markdown.contains("Primary cause"));
         assert!(markdown.contains("Troubleshooting"));
         assert!(!markdown.contains("alice"));
 
