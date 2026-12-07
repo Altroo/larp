@@ -3425,6 +3425,14 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_later_key_keeps_one_utf8_bom_on_the_first_line() {
+        let raw = "\u{FEFF}jump = E\r\ninvert_y = off\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "1");
+        assert_eq!(edited, "\u{FEFF}jump = E\r\ninvert_y = 1\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["invert_y"]), "\u{FEFF}jump = E\r\n");
+    }
+
+    #[test]
     fn upsert_ini_key_preserves_comments_and_deduplicates_aliases() {
         let raw = "# User comment\n[Controls]\na = Shift\nsensitivity = 1.5\njump = Space\n";
         let updated = upsert_ini_key(raw, "sprint", &["a"], "Ctrl");

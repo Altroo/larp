@@ -1784,8 +1784,9 @@ mod tests {
     #[test]
     fn f10_controls_survive_a_key_rebind() {
         use super::super::extra::{STARTS, selection, start};
-        let ini = "; custom controls\r\nprofile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n";
-        with_controls(ini, |s, path| {
+        let untouched = "; Caméra\r\nfocus = F\r\n";
+        let ini = format!("{untouched}profile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n");
+        with_controls(&ini, |s, path| {
             let sens = start("sensitivity").unwrap();
             let before = selection(s, sens);
             assert_eq!(before.custom, Some(1.48));
@@ -1793,6 +1794,8 @@ mod tests {
             assert!(!before.selected(before.index));
             set_to(s, Item::Start(sens), before.index);
             assert_eq!(mouse::look_sensitivity(), 1.5);
+            // The first F10 save converts the UTF-16 fixture to UTF-8.
+            assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
             for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
                 assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
             }
@@ -1804,7 +1807,8 @@ mod tests {
             }
             mouse::rebind_control("jump", b'Q').unwrap();
             let after = std::fs::read_to_string(path).unwrap();
-            for line in ["; custom controls", "jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+            assert!(after.starts_with(untouched));
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
             }
         });
