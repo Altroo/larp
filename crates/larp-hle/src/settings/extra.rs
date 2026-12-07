@@ -220,23 +220,29 @@ pub(super) fn live_now(o: &Start) -> bool {
     }
 }
 
-/// The index of a start option's value as kept (0, the default, when not kept).
-pub(super) fn current(s: &State, i: usize) -> usize {
-    if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
+pub(super) struct Selection {
+    /// Where to open the chooser, even when the live value falls between presets.
+    pub(super) index: usize,
+    pub(super) custom: Option<f32>,
+}
+
+impl Selection {
+    pub(super) fn selected(&self, index: usize) -> bool {
+        self.custom.is_none() && self.index == index
     }
+}
+
+/// Read the active value once for both the label and the chooser.
+pub(super) fn current(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
-    if o.key == "panel_shown" {
-        // (What shows now: F9 changes it too.)
-        return larp_gpu::overlay::perf::size() as usize;
-    }
-    match o.store {
+    let index = match o.store {
         Store::Sensitivity => {
             let sens = mouse::look_sensitivity();
-            o.values.iter().enumerate()
-                .filter_map(|(i, (value, _))| Some((i, (value.parse::<f32>().ok()? - sens).abs())))
+            let (index, distance) = o.values.iter().enumerate()
+                .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric sensitivity choice") - sens).abs()))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or(0, |(i, _)| i)
+                .expect("sensitivity presets");
+            return Selection { index, custom: (distance != 0.0).then_some(sens) };
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
@@ -244,10 +250,13 @@ pub(super) fn current(s: &State, i: usize) -> usize {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
         }
+        Store::Menu if o.key == "graphics_preset" => usize::from(performance_backup_available(s)),
+        Store::Menu if o.key == "panel_shown" => larp_gpu::overlay::perf::size() as usize,
         Store::Menu => menu::value(s, o.key)
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
             .unwrap_or_else(|| default_of(o)),
-    }
+    };
+    Selection { index, custom: None }
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -546,56 +555,6 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn f10_controls_survive_a_key_rebind() {
-        // The live input store initializes once per process. Give it a private
-        // file without changing the environment of other tests in this binary.
-        const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let dir = std::env::temp_dir().join(format!("larp-f10-rebind-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("controls.ini");
-            let ini = "; custom controls\r\nprofile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\n";
-            let mut bytes = vec![0xff, 0xfe];
-            bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
-            std::fs::write(&path, bytes).unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "settings::extra::tests::f10_controls_survive_a_key_rebind", "--nocapture"])
-                .env(CHILD, std::process::id().to_string())
-                .env("LARP_CONTROLS_INI", &path)
-                .env("LARP_MOUSE_INVERT_Y", "1")
-                .output().unwrap();
-            let _ = std::fs::remove_dir_all(dir);
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-            return;
-        }
-        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
-        let path = std::env::temp_dir().join(format!("larp-f10-rebind-{parent}")).join("controls.ini");
-        assert_eq!(mouse::controls_path(), path);
-        let mut s = State {
-            path: path.with_extension("settings.ini"),
-            file: super::super::file::File::parse(""),
-            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
-        };
-        let sens = start("sensitivity").unwrap();
-        assert_eq!(STARTS[sens].values[current(&s, sens)].0, "1.5");
-        let invert = start("invert_y").unwrap();
-        assert!(!fixed(invert));
-        assert_eq!(current(&s, invert), 0);
-        for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
-            let i = start(key).unwrap();
-            let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
-            set(&mut s, i, choice);
-            assert_eq!(current(&s, i), choice, "{key}");
-        }
-        mouse::rebind_control("jump", b'Q').unwrap();
-        let after = std::fs::read_to_string(path).unwrap();
-        for line in ["; custom controls", "jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
-            assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
-        }
-    }
 
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {

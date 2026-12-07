@@ -244,7 +244,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i).index)),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -274,7 +274,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if !super::extra::current(s, i).selected(to) {
                 super::extra::set(s, i, to);
             }
         }
@@ -410,7 +410,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
+                let now = super::extra::current(s, i).index;
                 let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
@@ -637,8 +637,8 @@ fn view(s: &State) -> View {
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
                         pending: false,
@@ -768,7 +768,7 @@ fn view(s: &State) -> View {
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), at.selected(j))).collect(),
                 notes,
             )
         }
@@ -1739,6 +1739,63 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn f10_controls_survive_a_key_rebind() {
+        use super::super::extra::{STARTS, current, fixed, start};
+
+        // The live input store initializes once per process. Give it a private
+        // file without changing the environment of other tests in this binary.
+        const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("larp-f10-rebind-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            let ini = "; custom controls\r\nprofile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n";
+            let mut bytes = vec![0xff, 0xfe];
+            bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
+            std::fs::write(&path, bytes).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "settings::look::tests::f10_controls_survive_a_key_rebind", "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("LARP_CONTROLS_INI", &path)
+                .env("LARP_MOUSE_INVERT_Y", "1")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let path = std::env::temp_dir().join(format!("larp-f10-rebind-{parent}")).join("controls.ini");
+        assert_eq!(mouse::controls_path(), path);
+        let mut s = State {
+            path: path.with_extension("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let sens = start("sensitivity").unwrap();
+        let before = current(&s, sens);
+        assert_eq!(before.custom, Some(1.48));
+        assert_eq!(STARTS[sens].values[before.index].0, "1.5");
+        assert!(!before.selected(before.index));
+        set_to(&mut s, Item::Start(sens), before.index);
+        assert_eq!(mouse::look_sensitivity(), 1.5);
+        let invert = start("invert_y").unwrap();
+        assert!(!fixed(invert));
+        assert!(current(&s, invert).selected(0));
+        for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+            let i = start(key).unwrap();
+            let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+            set_to(&mut s, Item::Start(i), choice);
+            assert!(current(&s, i).selected(choice), "{key}");
+        }
+        mouse::rebind_control("jump", b'Q').unwrap();
+        let after = std::fs::read_to_string(path).unwrap();
+        for line in ["; custom controls", "jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+            assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+        }
     }
 
     #[test]
