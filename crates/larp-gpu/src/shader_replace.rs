@@ -289,7 +289,11 @@ pub fn open(built: &str) -> Result<(), String> {
             }
             let named = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder);
             let (dir, expected) = match named {
-                Some(dir) => (dir, ""),
+                Some(dir) => {
+                    // The packaged launchers explicitly name the folder beside larp.exe.
+                    let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged_folder(&dir, &exe));
+                    (dir, if packaged { built } else { "" })
+                }
                 None => (folder()?, built),
             };
             // Before the files load: an edit while reading changes this, so it fails closed.
@@ -339,6 +343,13 @@ pub(super) fn missing_wide_variants() -> usize {
         .get()
         .and_then(|folder| folder.as_ref().ok())
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+}
+
+/// Whether a named folder is the package's, including a relative path to it.
+fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else { return false };
+    let beside = parent.join("shader-replace");
+    dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The first default replacement folder that exists.
@@ -1257,6 +1268,21 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn launcher_paths_to_the_packaged_folder_are_checked() {
+        let root = std::env::temp_dir().join(format!("larp-shader-launcher-{}", std::process::id()));
+        let bin = root.join("bin");
+        let package = bin.join("shader-replace");
+        let custom = root.join("shader-replace");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let exe = bin.join("larp.exe");
+        assert!(super::is_packaged_folder(&package, &exe));
+        assert!(super::is_packaged_folder(&bin.join("..").join("bin").join("shader-replace"), &exe));
+        assert!(!super::is_packaged_folder(&custom, &exe));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
