@@ -1342,14 +1342,29 @@ const ACCESS_VIOLATION: Advice = Advice {
     doc_label: "Troubleshooting §2B — access violation on AMD RX 9000",
 };
 
+const AMD_ACCESS_VIOLATION: Advice = Advice {
+    id: "amd-access-violation",
+    title: "AMD shader-compiler crash (`0xC0000005` in `amdxc64.dll`)",
+    cause: "AMD's `amdxc64.dll` shader compiler crashed while compiling a shader on an RX 9060 XT, RX 9070 or RX 9070 XT. Previously cached DXIL from before the translator fix keeps triggering the same null-pointer crashes.",
+    steps: &[
+        "Replace `Larp\\bin\\larp.exe` with the latest build (Enhanced v2 or newer).",
+        "Delete the entire `Larp\\cache` folder: cached DXIL from before the fix is still fed to `amdxc64.dll` otherwise.",
+        "Launch `series-s.cmd`.",
+        "If one new shader still faults, skip it with `LARP_LEAVE_OUT=<16-char hex shader hash>`.",
+    ],
+    confidence: "high",
+    doc: DOC,
+    doc_label: "Troubleshooting §2B — access violation on AMD RX 9060 XT/9070",
+};
+
 const ABORT: Advice = Advice {
     id: "abort",
-    title: "Intentional abort (`0xC0000409`)",
-    cause: "The layer stopped on purpose, usually because it could not make the host copy of the `WaterTarget` texture. Laptops with an integrated GPU are the most common cause: Windows started `larp.exe` on the iGPU instead of the dedicated card.",
+    title: "WaterTarget abort (`0xC0000409`)",
+    cause: "The layer stopped with `WaterTarget: no host copy of the texture; stopping` because it could not make the host D3D12 texture/readback copy. Laptops with an integrated GPU are the most common cause: Windows started `larp.exe` on the iGPU instead of the dedicated card. Tight VRAM on 6-8 GB cards is the other.",
     steps: &[
         "Windows Settings → System → Display → Graphics → add `Larp\\bin\\larp.exe` → set it to High performance.",
-        "8 GB cards: use `series-s.cmd` and set `stream_budget = 2000` (or `2500`) in `options.ini`.",
-        "Close VRAM-heavy background apps (browsers, overlays, Wallpaper Engine).",
+        "Launch `series-s.cmd`.",
+        "Set `stream_budget = 2000` in `options.ini` (or `2500` on a card with more headroom).",
         "Set the Windows pagefile to System managed, or at least twice the installed RAM, on an SSD with free space.",
     ],
     confidence: "high",
@@ -1376,7 +1391,7 @@ const MISSING_TTDB: Advice = Advice {
     title: "Breakpoint at `+0x3e42541` — missing `ttdb_graphics.ttpf`",
     cause: "The game folder is incomplete: `data\\ttdb\\graphics\\ttdb_graphics.ttpf` (34,411,776 bytes) is missing. Entering the world asks for a graphics texture-database key and hits the assertion.",
     steps: &[
-        "Check `<game_dir>\\data\\ttdb\\graphics\\ttdb_graphics.ttpf` and restore it from a complete game package.",
+        "Check `<game_dir>\\data\\ttdb\\graphics\\ttdb_graphics.ttpf` (34,411,776 bytes) and restore it from a complete game package.",
         "Confirm `Larp\\game-dir.txt` points at that complete folder, then rerun `configure.cmd` or the launcher.",
     ],
     confidence: "high",
@@ -1400,8 +1415,8 @@ const BAD_RESOLUTION: Advice = Advice {
 
 const SERIES_S_DLAA: Advice = Advice {
     id: "series-s-dlaa",
-    title: "Breakpoint at `+0x2219650` — native 1080p DLAA on Series S",
-    cause: "Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).",
+    title: "Breakpoint at `+0x2219650` — Series S boot-screen crash (native 1080p DLAA)",
+    cause: "Crashes during the boot screens on Series S: Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).",
     steps: &[
         "Set `upscaler_scale` to `quality` (0.67) or `performance` (0.5) in `data\\7952987A\\settings.ini`.",
         "Or launch with `series-x.cmd`.",
@@ -1413,10 +1428,10 @@ const SERIES_S_DLAA: Advice = Advice {
 
 const MISSING_RPF: Advice = Advice {
     id: "missing-rpf",
-    title: "Breakpoint at `+0x2237178`/`+0x2237320` — package mount failure",
-    cause: "`appdata0.rpf` is missing, corrupted, renamed (for example `appdata0 (1).rpf`), or `game_scarlett_master.exe` is above the `.rpf` files.",
+    title: "Breakpoint at `+0x2237178`/`+0x2237320` — package mount failure within 1 second",
+    cause: "Crashes within 1 second (`System Init`, `Frame 0`) because the package mount failed: `appdata0.rpf` is missing, corrupted, renamed (for example `appdata0 (1).rpf`), or `game_scarlett_master.exe` is above the `.rpf` files.",
     steps: &[
-        "Keep `game_scarlett_master.exe` in the same folder as `appdata0.rpf` and the other `.rpf` archives.",
+        "Keep `game_scarlett_master.exe` in the exact same folder as `appdata0.rpf` and the other `.rpf` archives.",
         "Re-run `configure.cmd` and relaunch.",
     ],
     confidence: "high",
@@ -1426,8 +1441,8 @@ const MISSING_RPF: Advice = Advice {
 
 const TRUNCATED_RPF: Advice = Advice {
     id: "truncated-rpf",
-    title: "Breakpoint at `+0x1ce6e13`/`+0x29defb1` — truncated `.rpf`",
-    cause: "A `.rpf` file is truncated or zero-filled, usually from an interrupted copy or extraction that still shows the expected size.",
+    title: "Breakpoint at `+0x1ce6e13`/`+0x29defb1` — truncated `.rpf` during boot/loading",
+    cause: "Crashes during boot or 1-4 minutes into the loading screen: a `.rpf` file is truncated or zero-filled, usually from an interrupted copy or extraction that still shows the expected size.",
     steps: &[
         "Re-verify the game files and re-copy the damaged `.rpf` files from the original backup.",
         "Check `pack\\story000_restofworld\\story000_restofworld.rpf` and `levels.rpf` first.",
@@ -1439,8 +1454,8 @@ const TRUNCATED_RPF: Advice = Advice {
 
 const AUDIO_CRASH: Advice = Advice {
     id: "audio-breakpoint",
-    title: "Breakpoint at `+0x4dcbc9d` — no usable audio output",
-    cause: "The game could not set up a spatial-audio playback device and an audio-thread lock was never released. This is fixed in current builds; an old build still hits the assertion.",
+    title: "Breakpoint at `+0x4dcbc9d` — no usable audio output (~15 seconds after launch)",
+    cause: "Crashes about 15 seconds after launch (`Frame 82`): the game could not set up a spatial-audio playback device and an audio-thread lock was never released. This is fixed in current builds; an old build still hits the assertion.",
     steps: &[
         "Update `larp.exe` to the latest build.",
         "If it still happens, set the default playback device's Spatial sound to Windows Sonic once, then back to Off, and relaunch.",
@@ -1452,11 +1467,12 @@ const AUDIO_CRASH: Advice = Advice {
 
 const WATCHDOG: Advice = Advice {
     id: "watchdog",
-    title: "Breakpoint at `+0x2215c35`/`+0x23cf683` — 30-second hang watchdog",
-    cause: "The title's watchdog fired because the main loop stopped making frames, usually during first-time shader compilation or a disk stall.",
+    title: "Breakpoint at `+0x2215c35`/`+0x23cf683` — 30-second freeze then crash",
+    cause: "A freeze for about 30 seconds followed by a crash: the title's 30-second hang watchdog fired because the main loop stalled, usually during first-time shader compilation or a disk I/O stall.",
     steps: &[
         "Simply relaunch: already-compiled pipelines in `Larp\\cache` are kept, so the next start continues where it stopped.",
-        "To see what stalled, run with `set LARP_STACKS_AT_KILL=1`; to disable the watchdog (a real hang then stays a hang) use `set LARP_TITLE_WATCHDOG=0`.",
+        "To see what stalled, run with `set LARP_STACKS_AT_KILL=1`.",
+        "To ride out a stall, `set LARP_TITLE_WATCHDOG=0` (a real hang then stays a hang instead of ending by itself).",
     ],
     confidence: "high",
     doc: DOC,
@@ -1525,7 +1541,9 @@ fn causes_of(parsed: &Parsed) -> Vec<Cause> {
     let code = parsed
         .exception_code
         .or(parsed.exit_code.map(|code| code as u32));
-    let code_advice = code.and_then(advice_for_code);
+    let amd_advice = (code == Some(0xC000_0005) && amd_compiler_crash(parsed))
+        .then_some(&AMD_ACCESS_VIOLATION);
+    let code_advice = amd_advice.or(code.and_then(advice_for_code));
     let scanned = parsed.codes.iter().find_map(|code| {
         u32::from_str_radix(code.trim_start_matches("0x"), 16)
             .ok()
@@ -1562,44 +1580,56 @@ fn causes_of(parsed: &Parsed) -> Vec<Cause> {
         confidence,
     }];
     // A specific mapped offset already explains the breakpoint; its generic
-    // entry is a duplicate and never appears with it.
+    // entry is a duplicate and never appears with it. The same holds for the
+    // generic access violation once the AMD compiler crash is named.
     let suppress_breakpoint = offset_advice.is_some();
+    let suppress_access_violation = primary.id == AMD_ACCESS_VIOLATION.id;
 
     if let Some(advice) = code_advice {
-        push_other(&mut out, advice, suppress_breakpoint);
+        push_other(&mut out, advice, suppress_breakpoint, suppress_access_violation);
     }
     for code in &parsed.codes {
         if let Some(value) = u32::from_str_radix(code.trim_start_matches("0x"), 16).ok()
             && let Some(advice) = advice_for_code(value)
         {
-            push_other(&mut out, advice, suppress_breakpoint);
+            push_other(&mut out, advice, suppress_breakpoint, suppress_access_violation);
         }
     }
     if parsed.signals.device_removed {
-        push_other(&mut out, &DEVICE_REMOVED, suppress_breakpoint);
+        push_other(&mut out, &DEVICE_REMOVED, suppress_breakpoint, suppress_access_violation);
     }
     if parsed.signals.device_hung {
-        push_other(&mut out, &DEVICE_HUNG, suppress_breakpoint);
+        push_other(&mut out, &DEVICE_HUNG, suppress_breakpoint, suppress_access_violation);
     }
     if parsed.signals.shader_replace {
-        push_other(&mut out, &SHADER_REPLACE, suppress_breakpoint);
+        push_other(&mut out, &SHADER_REPLACE, suppress_breakpoint, suppress_access_violation);
     }
     if parsed.signals.cache {
-        push_other(&mut out, &CACHE, suppress_breakpoint);
+        push_other(&mut out, &CACHE, suppress_breakpoint, suppress_access_violation);
     }
     if parsed.signals.dxr {
-        push_other(&mut out, &DXR, suppress_breakpoint);
+        push_other(&mut out, &DXR, suppress_breakpoint, suppress_access_violation);
     }
     if parsed.signals.stall || parsed.signals.card_wait {
-        push_other(&mut out, &STALL, suppress_breakpoint);
+        push_other(&mut out, &STALL, suppress_breakpoint, suppress_access_violation);
     }
     out
 }
 
 /// Adds a non-primary signal with a lower confidence. The generic breakpoint
-/// is left out when a specific offset already explained the breakpoint.
-fn push_other(out: &mut Vec<Cause>, advice: &'static Advice, suppress_breakpoint: bool) {
+/// is left out when a specific offset already explained the breakpoint, and
+/// the generic access violation when the AMD compiler crash already explains
+/// it.
+fn push_other(
+    out: &mut Vec<Cause>,
+    advice: &'static Advice,
+    suppress_breakpoint: bool,
+    suppress_access_violation: bool,
+) {
     if suppress_breakpoint && advice.id == BREAKPOINT.id {
+        return;
+    }
+    if suppress_access_violation && advice.id == ACCESS_VIOLATION.id {
         return;
     }
     let confidence = if advice.confidence == "high" {
@@ -1614,6 +1644,24 @@ fn push_cause(out: &mut Vec<Cause>, advice: &'static Advice, confidence: &'stati
     if !out.iter().any(|cause| cause.advice.id == advice.id) {
         out.push(Cause { advice, confidence });
     }
+}
+
+fn amd_compiler_crash(parsed: &Parsed) -> bool {
+    if parsed
+        .fault
+        .as_ref()
+        .and_then(|frame| frame.module.as_deref())
+        .is_some_and(|module| module.to_ascii_lowercase().contains("amdxc64"))
+    {
+        return true;
+    }
+    let gpu = parsed
+        .gpu_device
+        .as_deref()
+        .or(parsed.gpu.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    gpu.contains("rx 9060") || gpu.contains("rx 9070")
 }
 
 fn advice_for_code(code: u32) -> Option<&'static Advice> {
@@ -2191,20 +2239,67 @@ mod tests {
                 "resolution-breakpoint",
             ),
             ("0x80000003", -2147483645, "0x2219650", "series-s-dlaa"),
+            ("0x80000003", -2147483645, "0x2237178", "missing-rpf"),
+            ("0x80000003", -2147483645, "0x2237320", "missing-rpf"),
+            ("0x80000003", -2147483645, "0x1ce6e13", "truncated-rpf"),
+            ("0x80000003", -2147483645, "0x29defb1", "truncated-rpf"),
+            ("0x80000003", -2147483645, "0x4dcbc9d", "audio-breakpoint"),
+            ("0x80000003", -2147483645, "0x2215c35", "watchdog"),
             ("0x80000003", -2147483645, "0x23cf683", "watchdog"),
         ] {
             let report = analyze(&sample(code, exit, offset));
-            assert!(
-                cause_ids(&report).contains(&id),
-                "{code}/{offset}: expected {id}, got {:?}",
-                cause_ids(&report)
-            );
+            let ids = cause_ids(&report);
+            assert_eq!(ids.first().copied(), Some(id), "{code}/{offset}: {ids:?}");
+            assert!(!ids.contains(&"breakpoint"), "{code}/{offset}: {ids:?}");
         }
-        let abort = analyze(&loaded(&[("logs/play.log", &play(-1073740791, ""))]));
+        let abort = analyze(&loaded(&[(
+            "logs/play.log",
+            &play(
+                -1073740791,
+                "WaterTarget: no host copy of the texture; stopping",
+            ),
+        )]));
+        let ids = cause_ids(&abort);
+        assert_eq!(ids, vec!["abort"], "{ids:?}");
+        assert!(abort.causes[0].advice.title.contains("WaterTarget"));
         assert!(
-            cause_ids(&abort).contains(&"abort"),
+            abort.causes[0]
+                .advice
+                .steps
+                .iter()
+                .any(|step| step.contains("stream_budget = 2000"))
+        );
+    }
+
+    #[test]
+    fn amd_compiler_crash_is_named_and_the_generic_one_is_suppressed() {
+        let module = analyze(&loaded(&[
+            ("logs/play.log", &play(-1073741819, "")),
+            (
+                "data/7952987A/crashes.log",
+                "larp: unhandled exception 0xC0000005 at amdxc64.dll+0x1234\n",
+            ),
+        ]));
+        assert_eq!(
+            cause_ids(&module),
+            vec!["amd-access-violation"],
             "{:?}",
-            cause_ids(&abort)
+            cause_ids(&module)
+        );
+        assert!(module.causes[0].advice.title.contains("amdxc64"));
+
+        let gpu = analyze(&loaded(&[(
+            "logs/play.log",
+            &play(
+                -1073741819,
+                "2026-12-06T12:00:00.000000Z INFO larp_gpu::host: host device: selected high-performance adapter adapter=\"AMD Radeon RX 9070 XT\" vendor=0x1002 vram_mb=16384",
+            ),
+        )]));
+        assert_eq!(
+            cause_ids(&gpu),
+            vec!["amd-access-violation"],
+            "{:?}",
+            cause_ids(&gpu)
         );
     }
 
@@ -2272,6 +2367,19 @@ mod tests {
             ),
         )]));
         assert!(cause_ids(&shader).contains(&"shader-replace"));
+        assert_eq!(
+            cause_ids(&shader).first().copied(),
+            Some("shader-replace"),
+            "{:?}",
+            cause_ids(&shader)
+        );
+        assert!(
+            shader.causes[0]
+                .advice
+                .steps
+                .iter()
+                .any(|step| step.contains("shader-replace"))
+        );
 
         let cache = analyze(&loaded(&[(
             "logs/play.log",
