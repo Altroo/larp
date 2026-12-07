@@ -99,6 +99,17 @@ Once configured, you can start the game simply with:
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
 - Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
+- `VKD3D_CONFIG` also gets `no_descriptor_heap`: vkd3d-proton's `VK_EXT_descriptor_heap` path faults the card on NVIDIA's driver (Xid 31, then Xid 13; [vkd3d-proton#3197](https://github.com/HansKristian-Work/vkd3d-proton/issues/3197)).
+- `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`: with that extension the driver and vkd3d-proton wrap a 32-bit buffer offset, a shader reads 4 GiB past its buffer (Xid 13, MMU fault in SM warps) and the title's watchdog ends the game.
+- `__GL_SHADER_DISK_CACHE_SIZE=21474836480` (20 GB): the driver's default of about 1 GB fills within minutes here, and the driver then evicts the previous session's shaders and compiles them again.
+
+### Pipelines kept between launches (vkd3d-proton 3.2 and later)
+
+Under `pipeline_library_app_cache`, vkd3d-proton writes `larp`'s pipeline library. Before 3.2 it stores only shader *identifiers* there (112 bytes each, no driver blob), so every pipeline is compiled again at every launch: 400-450 CPU-seconds per launch were measured, and warming first changed nothing. vkd3d-proton 3.2 (from commit `55efc53`) saves the compiled pipeline in the library, but only while its own global pipeline cache is not enforced. `VKD3D_SHADER_CACHE_PATH=0` keeps that cache off: it sets `PIPELINE_LIBRARY_APP_CACHE_ONLY`.
+
+`linux/run.sh` reads the vkd3d-proton version from the Proton it picked (`--print-env` shows it). When that version is 3.2 or later and the pipeline blobs are on, it defaults `VKD3D_SHADER_CACHE_PATH=0`. Older versions keep vkd3d-proton's own cache as before. With 3.2 and `0`, a library load took 6 us instead of 135-1,400 ms. The library grew to about 800 MB with one driver blob per pipeline. The title's `Shaders Compiling` queue drained from 760 to 0 in about 15 s at startup instead of staying high. A pipeline seen for the first time is still compiled once. For example, GE-Proton 11-16 ships vkd3d-proton 3.2, GE-Proton 11-7 and 11-12 ship 3.1, and UMU-Proton 10 ships 3.0.
+
+A `VKD3D_CONFIG`, `VKD3D_SHADER_CACHE_PATH` or `VKD3D_DISABLE_EXTENSIONS` set in the environment or in `linux.env` overrides these defaults.
 
 ### AMD
 
@@ -135,4 +146,5 @@ Set `LARP_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 - **Host ray tracing disabled / shader compile errors**: run `./linux/setup.sh` to install the native Microsoft `d3dcompiler_47.dll`. Wine's builtin may fail on `RWByteAddressBuffer::Load4`; the old 2013 Microsoft DLL can instead fail with `X3506: unrecognized compiler target 'cs_5_1'` or `vs_5_1`. Setup recognizes that exact old version and upgrades it to Windows SDK 10.0.28000.2705, saving the original as `d3dcompiler_47.dll.old-2013`. Other native DLL versions are left untouched. Check `play.log` for `host ray tracing: on` after starting the game; DLL presence alone does not confirm shader compilation.
 - **`int3` / `0x80000003` crash at startup with custom resolution**: leave `LARP_RESOLUTION` unset on Series X builds. The title allocates a fixed 64 MiB 4K backbuffer arena and asserts if lower resolutions leave too much of that arena unused; `larp` scales the window automatically.
 - **Blank/frozen window under X11 compositors (`picom`, etc.) or tiling WMs**: toggle fullscreen with your window manager or `Alt+Enter` so the compositor unredirects the swap chain window.
+- **Diagnosing a GPU crash (device removed, NVIDIA Xid 13 in `journalctl -k`)**: launch with `LARP_DIAG=fault ./linux/run.sh`. This adds `breadcrumbs_sync,fault` to `VKD3D_CONFIG` and sets `VKD3D_DEBUG=err`. vkd3d-proton's fault report then names the address the faulting shader read and the resource that held it. Use `breadcrumbs_sync`, not `breadcrumbs`: under Wine the process ends before an asynchronous report is written. This mode is slower, so use it only to hunt a crash.
 - **Debugging stalls or black frames**: launch with `LARP_STALL_S=5` (dumps all thread stacks on stalls) or `LARP_CAPTURE=/tmp/larp-capture` (saves presented PNGs), e.g. `LARP_STALL_S=5 ./linux/run.sh`.

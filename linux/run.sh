@@ -184,13 +184,59 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
+VKD3D_VERSION="$(larp_vkd3d_proton_version "$PROTON_DIR")"
+# A VKD3D_CONFIG of the user's is taken as it is; otherwise the defaults below
+# are joined into one.
+_vkd3d_config=()
 # When LARP_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
 # vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
 _blobs_lower="${LARP_PIPELINE_BLOBS:-1}"
 _blobs_lower="${_blobs_lower,,}"
-if [[ "$_blobs_lower" != "0" && "$_blobs_lower" != "off" ]]; then
-  export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+_blobs=1
+if [[ "$_blobs_lower" == "0" || "$_blobs_lower" == "off" ]]; then
+  _blobs=0
 fi
+if [[ "$_blobs" -eq 1 ]]; then
+  _vkd3d_config+=(pipeline_library_app_cache)
+  # vkd3d-proton 3.2 (commit 55efc53 and later) saves the compiled pipeline in
+  # larp's pipeline library, but only while its own global pipeline cache is
+  # not enforced; VKD3D_SHADER_CACHE_PATH=0 sets PIPELINE_LIBRARY_APP_CACHE_ONLY,
+  # which keeps it off. With vkd3d-proton's cache on, the library holds only
+  # shader identifiers (112 bytes each) and every pipeline is compiled again at
+  # each launch: 400-450 CPU-seconds measured. With 3.2 and 0, a library load
+  # takes 6 us. Older vkd3d-proton cannot save pipelines: left as it is.
+  if larp_version_at_least "$VKD3D_VERSION" 3.2; then
+    export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-0}"
+  fi
+fi
+if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+  # VK_EXT_descriptor_heap faults the card on NVIDIA's driver (Xid 31, then
+  # Xid 13; vkd3d-proton#3197, still open on 610.57.04).
+  _vkd3d_config+=(no_descriptor_heap)
+  # With VK_NV_raw_access_chains, the driver and vkd3d-proton wrap a 32-bit
+  # buffer offset and a shader reads 4 GiB past its buffer: Xid 13 (MMU fault
+  # in SM warps), then the title's watchdog ends the game.
+  export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}"
+fi
+if [[ -z "${VKD3D_CONFIG+x}" && "${#_vkd3d_config[@]}" -gt 0 ]]; then
+  VKD3D_CONFIG="$(IFS=,; printf '%s' "${_vkd3d_config[*]}")"
+  export VKD3D_CONFIG
+fi
+# LARP_DIAG=fault hunts a GPU crash: vkd3d-proton's fault report names the
+# address a faulting shader read and the resource that held it (an NVIDIA
+# Xid 13). breadcrumbs_sync, not breadcrumbs: under Wine the process ends
+# before an asynchronous report is written. Slower; for hunting, not for play.
+case "${LARP_DIAG:-}" in
+  '') ;;
+  fault)
+    export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}breadcrumbs_sync,fault"
+    export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
+    printf 'note: LARP_DIAG=fault: VKD3D_CONFIG=%s (slower; for hunting a GPU crash)\n' "$VKD3D_CONFIG" >&2
+    ;;
+  *)
+    printf 'warning: LARP_DIAG=%s is not known (fault); left off.\n' "$LARP_DIAG" >&2
+    ;;
+esac
 
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
@@ -220,6 +266,9 @@ case "$GPU_VENDOR" in
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
     export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
     export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
+    # The driver's cache holds about 1 GB by default, which this title fills
+    # in minutes, throwing out the pipelines of the run before: 20 GB.
+    export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-21474836480}"
     export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
@@ -280,6 +329,10 @@ if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
 GPU vendor:                   $GPU_VENDOR
 PROTONPATH:                   $PROTONPATH
+vkd3d-proton:                 ${VKD3D_VERSION:-unknown}
+VKD3D_CONFIG:                 ${VKD3D_CONFIG:-}
+VKD3D_SHADER_CACHE_PATH:      ${VKD3D_SHADER_CACHE_PATH:-}
+VKD3D_DISABLE_EXTENSIONS:     ${VKD3D_DISABLE_EXTENSIONS:-}
 WINEPREFIX:                   $WINEPREFIX
 LARP_LINUX_DATA:              $LARP_LINUX_DATA
 LARP_LINUX_CACHE:             $LARP_LINUX_CACHE

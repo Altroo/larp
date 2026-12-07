@@ -57,7 +57,8 @@ larp_load_dirs() {
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL)
+  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG VKD3D_SHADER_CACHE_PATH \
+    VKD3D_DISABLE_EXTENSIONS VKD3D_DEBUG RADV_EXPERIMENTAL)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -230,6 +231,21 @@ larp_has_old_d3dcompiler() {
   [[ -f "$dll" ]] && [[ "$(sha256sum "$dll" | cut -d ' ' -f 1)" == "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4" ]]
 }
 
+
+# The version of the vkd3d-proton a Proton ships (as 3.2.0), read from its
+# d3d12core.dll: the engine version it gives Vulkan follows the string "vkd3d".
+# Prints nothing when the DLL is missing or holds no such version.
+larp_vkd3d_proton_version() {
+  local dll="$1/files/lib/wine/vkd3d-proton/x86_64-windows/d3d12core.dll"
+  [[ -f "$dll" ]] || return 0
+  LC_ALL=C grep -aoP 'vkd3d\x00+\K[0-9]+\.[0-9]+(\.[0-9]+)?(?=\x00)' "$dll" 2>/dev/null | head -n 1 || true
+}
+
+# Succeeds when dotted version $1 is at least $2 (3.2.0 >= 3.2).
+larp_version_at_least() {
+  [[ -n "$1" ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]
+}
 
 larp_find_nvidia_wine_dir() {
   local dirs=(
