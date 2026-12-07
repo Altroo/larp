@@ -560,9 +560,11 @@ fn parse_line(full: &str, message: &str, parsed: &mut Parsed) {
     let low = message.to_ascii_lowercase();
     let whole = full.to_ascii_lowercase();
 
-    // The host adapter, as `larp-gpu` logs it.
+    // The host adapter, as `larp-gpu` logs it. `adapter` is an unquoted
+    // description with spaces (`NVIDIA GeForce RTX 4060 Laptop GPU`), so it
+    // ends at the next field, not at the first space.
     if low.contains("selected high-performance adapter") {
-        if let Some(value) = field_value(full, "adapter=") {
+        if let Some(value) = adapter_value(full) {
             parsed.gpu_device = Some(value.clone());
             parsed.gpu = Some(value);
         }
@@ -585,6 +587,24 @@ fn parse_line(full: &str, message: &str, parsed: &mut Parsed) {
         if let Some(value) = field_value(full, "driver=") {
             if parsed.driver.is_none() {
                 parsed.driver = Some(value);
+            }
+        }
+    }
+
+    // The title's settings summary, for context only. These are display
+    // values; they must not count as crash evidence.
+    if low.contains("options set:") {
+        for key in [
+            "upscaler",
+            "upscaler_mode",
+            "frame_generation",
+            "frame_generator",
+            "sync_interval",
+            "desired_fps",
+            "reflex",
+        ] {
+            if let Some(value) = key_value(full, key) {
+                push_setting(parsed, key, &value);
             }
         }
     }
@@ -797,6 +817,23 @@ fn value_after_label(line: &str, label: &str, allow_space: bool) -> Option<Strin
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+fn adapter_value(line: &str) -> Option<String> {
+    let at = line.find("adapter=")?;
+    let rest = &line[at + "adapter=".len()..];
+    if let Some(rest) = rest.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return (!rest[..end].is_empty()).then(|| rest[..end].to_owned());
+    }
+    // The description has spaces; it ends at the next field.
+    let end = [" vendor=", " vram_mb=", " driver=", " error="]
+        .iter()
+        .filter_map(|field| rest.find(field))
+        .min()
+        .unwrap_or(rest.len());
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 fn field_value(line: &str, key: &str) -> Option<String> {
     let at = line.find(key)?;
     let rest = &line[at + key.len()..];
@@ -808,6 +845,17 @@ fn field_value(line: &str, key: &str) -> Option<String> {
         let value = rest[..end].trim_matches(|c| c == ',' || c == ';');
         (!value.is_empty()).then(|| value.to_owned())
     }
+}
+
+fn key_value(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let at = line.find(&needle)?;
+    let rest = &line[at + needle.len()..];
+    let end = rest
+        .find(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let value = rest[..end].trim().trim_matches('"');
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn vendor_name(value: &str) -> String {
@@ -1749,7 +1797,10 @@ fn gpu_line(report: &Report) -> Option<String> {
     let device = report.gpu_device.as_deref().or(report.gpu.as_deref())?;
     let mut parts = Vec::new();
     if let Some(vendor) = &report.gpu_vendor {
-        parts.push(vendor.clone());
+        // Do not repeat a vendor the model name already has.
+        if !device.to_ascii_lowercase().contains(&vendor.to_ascii_lowercase()) {
+            parts.push(vendor.clone());
+        }
     }
     if let Some(vram) = report.gpu_vram_mb {
         parts.push(format!("{vram} MB"));
@@ -2359,6 +2410,62 @@ mod tests {
             Some("Series X, keyboard & mouse")
         );
         assert_eq!(report.profile.as_deref(), Some("series-x-kbm"));
+    }
+
+    #[test]
+    fn ansi_adapter_line_keeps_the_full_gpu_model_and_context() {
+        let ansi = "\x1b[2m2026-12-06T21:47:04.765246Z\x1b[0m \x1b[32m INFO\x1b[0m \
+                    \x1b[2mlarp_gpu::host\x1b[0m\x1b[2m:\x1b[0m host device: selected \
+                    high-performance adapter \x1b[3madapter\x1b[0m\x1b[2m=\x1b[0mNVIDIA GeForce \
+                    RTX 4060 Laptop GPU \x1b[3mvendor\x1b[0m\x1b[2m=\x1b[0m0x10de \
+                    \x1b[3mvram_mb\x1b[0m\x1b[2m=\x1b[0m7956";
+        let settings = "settings       C:\\Games\\CNF-Larp\\Larp\\data\\7952987A\\settings.ini: \
+                        19 of 103 options set: upscaler=dlss, upscaler_mode=quality, \
+                        frame_generation=4x, frame_generator=dlss, reflex=boost, sync_interval=2, \
+                        desired_fps=60";
+        let text = format!(
+            "build          Xbox Series master (b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93)\n\
+             console        Xbox Series S\n\
+             {ansi}\n\
+             {settings}\n"
+        );
+        let report = analyze(&loaded(&[("logs/play.log", &text)]));
+        assert_eq!(
+            report.gpu_device.as_deref(),
+            Some("NVIDIA GeForce RTX 4060 Laptop GPU")
+        );
+        assert_eq!(report.gpu_vendor.as_deref(), Some("NVIDIA"));
+        assert_eq!(report.gpu_vram_mb, Some(7956));
+        assert!(
+            report
+                .settings
+                .iter()
+                .any(|setting| setting == "upscaler dlss")
+        );
+        assert!(
+            report
+                .settings
+                .iter()
+                .any(|setting| setting == "frame_generation 4x")
+        );
+        assert!(
+            report
+                .settings
+                .iter()
+                .any(|setting| setting == "sync_interval 2")
+        );
+
+        // A settings/GPU line alone is still not crash evidence.
+        assert!(!report.crash_evidence);
+        assert!(report.fingerprint.is_none());
+
+        let markdown = render_markdown(&report);
+        assert!(
+            markdown.contains("NVIDIA GeForce RTX 4060 Laptop GPU (7956 MB)"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("NVIDIA (NVIDIA"));
+        assert!(!markdown.lines().any(|line| line.starts_with("fingerprint ")));
     }
 
     #[test]
