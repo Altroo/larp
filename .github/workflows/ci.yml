@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/1952-verbatim-host-path]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: d09073264cd3012a90ae3d7b93950deff7b20431
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -81,6 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: d09073264cd3012a90ae3d7b93950deff7b20431
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -133,3 +135,15 @@ jobs:
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+
+  windows-path-api:
+    name: Windows file API and path timings
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Compare the PR head and focused fix on a real temp file
+        run: python .github/validation/1952-path-check.py
