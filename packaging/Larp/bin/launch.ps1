@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = 'default' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -29,8 +29,8 @@ if (Test-Path $ini) {
         $opt[$k] = $v
     }
 }
-if ($opt['frame_rate'] -notin '30', '40', '60') {
-    throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
+if ($opt['frame_rate'] -notin 'default', '30', '40', '60') {
+    throw "${ini}: frame_rate is default, 30, 40 or 60, not $($opt['frame_rate'])"
 }
 if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
     throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
@@ -40,7 +40,7 @@ if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
-$env:LARP_FRAME_RATE = $opt['frame_rate']
+if ($opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
@@ -60,7 +60,7 @@ if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['
 $args_ += '--'
 if (-not $Intro) { $args_ += '-skipToIIS' }
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
-Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget'])"
+Write-Host "options.ini: frame rate $($opt['frame_rate']), stream budget $($opt['stream_budget'])"
 Write-Host "log:  $log"
 $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
