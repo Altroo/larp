@@ -423,6 +423,9 @@ struct Signals {
     /// A line that reports a crash directly (`unhandled exception`, a panic,
     /// `crash at`), even when it has no code or module.
     crash_line: bool,
+    /// DRED/heap/allocation evidence that a device removal came from shader
+    /// heap or allocation pressure, not just the generic status.
+    heap_capacity: bool,
 }
 
 #[derive(Clone)]
@@ -667,6 +670,10 @@ fn parse_line(full: &str, message: &str, parsed: &mut Parsed) {
         || low.contains("faulting gpu address")
     {
         parsed.signals.dred = true;
+        push_notable(parsed, full);
+    }
+    if heap_capacity_signal(&low) {
+        parsed.signals.heap_capacity = true;
         push_notable(parsed, full);
     }
     if full.contains("CardWait") {
@@ -1056,6 +1063,32 @@ fn dxr_signal(low: &str) -> bool {
         || low.contains("ray tracing: not running")
 }
 
+/// Evidence that a device removal came from shader-heap or allocation
+/// pressure. The generic `0x887A0005` status alone is not this: the log must
+/// say so, through a DRED conclusion ("no list was in flight and no page
+/// fault" plus the shader-heap note), an explicit heap-budget diagnostic, or
+/// an allocation failure.
+fn heap_capacity_signal(low: &str) -> bool {
+    let dred_outside = low.contains("no list was in flight and no page fault");
+    let explicit_heap = low.contains("check the shader heap")
+        || low.contains("shader heap filled")
+        || low.contains("shader heap is full")
+        || low.contains("shader heap exhausted")
+        || low.contains("heap budget")
+        || low.contains("001abc0f");
+    let allocation = (low.contains("out of memory")
+        || low.contains("out of vram")
+        || low.contains("allocation failed")
+        || low.contains("allocation failure")
+        || low.contains("alloc_fail"))
+        && (low.contains("gpu")
+            || low.contains("device")
+            || low.contains("heap")
+            || low.contains("pipeline")
+            || low.contains("shader"));
+    dred_outside || explicit_heap || allocation
+}
+
 fn push_notable(parsed: &mut Parsed, line: &str) {
     let line = short(line);
     if !parsed.notable.iter().any(|seen| seen == &line) && parsed.notable.len() < MAX_NOTABLE {
@@ -1300,17 +1333,32 @@ const DOC: &str =
 
 const DEVICE_REMOVED: Advice = Advice {
     id: "device-removed",
-    title: "GPU device removed (`0x887A0005`)",
-    cause: "Windows reset the GPU while the title was running. On NVIDIA cards this is usually the driver's default 512 MiB shader heap filling up once the game loads its ray-tracing and compute pipelines; on AMD or low-VRAM cards it is usually memory pressure while entering the world.",
+    title: "GPU device removed (`0x887A0005`) — cause not established",
+    cause: "`0x887A0005` is DXGI_ERROR_DEVICE_REMOVED, a generic status: Windows or the driver reset the device. On its own it does not show why (shader-heap pressure, a hung command, a driver reset, or hardware).",
+    steps: &[
+        "Collect evidence before changing driver settings: run once with `set LARP_D3D12_DRED=1`, reproduce, then attach the new `zip-logs` output and the driver's removal reason.",
+        "The log's DRED breadcrumbs, page fault, and `TdrLevel`/`TdrDelay`/`TdrDdiDelay` lines name where the removal happened.",
+        "Do not raise a driver heap budget by default: the heap-specific advice applies only when the log shows shader-heap or allocation evidence.",
+        "If the removal is during world entry on an AMD or 8-12 GB card, see the guide's memory-pressure checks.",
+    ],
+    confidence: "medium",
+    doc: DOC,
+    doc_label: "Troubleshooting §2A — generic device removal",
+};
+
+const DEVICE_REMOVED_HEAP: Advice = Advice {
+    id: "device-removed-heap",
+    title: "GPU device removed (`0x887A0005`) — confirmed shader-heap/allocation pressure",
+    cause: "The log has DRED or allocation/heap evidence for the removal: for example no list was in flight and no page fault with a shader-heap diagnostic, an explicit heap-budget message, or an allocation failure. This is the case where NVIDIA's default 512 MiB shader heap can fill up once the game loads its ray-tracing and compute pipelines.",
     steps: &[
         "NVIDIA: run `larp.exe nv-profile --mb 2048` (or `--mb 1024` on an 8 GB card) from an Administrator PowerShell, then check it with `larp.exe nv-profile`.",
         "Enable Resizable BAR in the BIOS and Hardware-Accelerated GPU Scheduling in Windows Graphics settings.",
-        "AMD or 8-12 GB cards: launch `series-s.cmd`, set `stream_budget = 2500` in `options.ini`, and delete `Larp\\cache`.",
-        "If it keeps happening, run once with `set LARP_D3D12_DRED=1` and attach the new `zip-logs` output: the log then names the command and faulting address.",
+        "If the evidence names VRAM allocation pressure instead, use `series-s.cmd`, set `stream_budget = 2500`, and delete `Larp\\cache` on AMD or low-VRAM cards.",
+        "Re-run once with `set LARP_D3D12_DRED=1` and attach the new `zip-logs` if it persists.",
     ],
     confidence: "high",
     doc: DOC,
-    doc_label: "Troubleshooting §2A — device removed/hung",
+    doc_label: "Troubleshooting §2A — confirmed shader-heap pressure",
 };
 
 const DEVICE_HUNG: Advice = Advice {
@@ -1319,7 +1367,7 @@ const DEVICE_HUNG: Advice = Advice {
     cause: "The GPU stopped responding to a command and Windows ended the device. The removal reason and DRED data in `play.log` say which command was in flight.",
     steps: &[
         "Run once with `set LARP_D3D12_DRED=1`, reproduce, then run `larp.exe zip-logs` and `larp.exe diagnose` on the new ZIP.",
-        "Apply the device-removed fixes too: `larp.exe nv-profile --mb 2048` (NVIDIA), Resizable BAR, HAGS, and delete `Larp\\cache`.",
+        "Only if the log confirms shader-heap or allocation pressure does the heap-specific device-removed advice apply; otherwise do not raise the shader heap.",
         "AMD: use `series-s.cmd`, set `stream_budget = 2500`, and try the latest `-amd` build.",
     ],
     confidence: "high",
@@ -1330,16 +1378,15 @@ const DEVICE_HUNG: Advice = Advice {
 const ACCESS_VIOLATION: Advice = Advice {
     id: "access-violation",
     title: "Access violation (`0xC0000005`)",
-    cause: "The title or a graphics driver wrote to memory it does not own. On AMD RX 9000 cards this has been `amdxc64.dll` crashing while compiling a shader; elsewhere it is often a stale shader cache or an out-of-date `larp.exe`.",
+    cause: "The title or a driver wrote to memory it does not own. Without the faulting module in `crashes.log`, the cause is not established; do not attribute it to a graphics driver on the GPU model alone.",
     steps: &[
-        "Update to the latest `larp.exe` build (Enhanced v2 or newer).",
-        "Delete the whole `Larp\\cache` folder, then relaunch with `series-s.cmd`.",
-        "If a specific shader still faults, skip it with `LARP_LEAVE_OUT=<16-hex-char shader hash>`.",
-        "Attach the `zip-logs` output; the faulting module and offset in `crashes.log` name the failing code.",
+        "Attach `crashes.log`/`zip-logs`: the `#0 <module>+0x...` line names the faulting code.",
+        "If it names `amdxc64.dll` on an RX 9060 XT, RX 9070 or RX 9070 XT, the AMD compiler advice applies: update larp and delete `Larp\\cache`.",
+        "If it names another module or no module was parsed, report that module and offset; update larp and try `series-s.cmd` as general checks.",
     ],
-    confidence: "high",
+    confidence: "medium",
     doc: DOC,
-    doc_label: "Troubleshooting §2B — access violation on AMD RX 9000",
+    doc_label: "Troubleshooting §2B — access violation",
 };
 
 const AMD_ACCESS_VIOLATION: Advice = Advice {
@@ -1541,13 +1588,14 @@ fn causes_of(parsed: &Parsed) -> Vec<Cause> {
     let code = parsed
         .exception_code
         .or(parsed.exit_code.map(|code| code as u32));
-    let amd_advice = (code == Some(0xC000_0005) && amd_compiler_crash(parsed))
+    let amd_advice = (code == Some(0xC000_0005) && amd_compiler_module(parsed))
         .then_some(&AMD_ACCESS_VIOLATION);
-    let code_advice = amd_advice.or(code.and_then(advice_for_code));
+    let code_advice =
+        amd_advice.or(code.and_then(|code| advice_for_code(code, parsed.signals.heap_capacity)));
     let scanned = parsed.codes.iter().find_map(|code| {
         u32::from_str_radix(code.trim_start_matches("0x"), 16)
             .ok()
-            .and_then(advice_for_code)
+            .and_then(|value| advice_for_code(value, parsed.signals.heap_capacity))
     });
 
     // Strongest evidence first: a mapped fault offset, then the exception or
@@ -1556,7 +1604,12 @@ fn causes_of(parsed: &Parsed) -> Vec<Cause> {
     let primary = offset_advice
         .or(code_advice)
         .or(scanned)
-        .or_else(|| parsed.signals.device_removed.then_some(&DEVICE_REMOVED))
+        .or_else(|| {
+            parsed
+                .signals
+                .device_removed
+                .then(|| device_removal_advice(parsed))
+        })
         .or_else(|| parsed.signals.device_hung.then_some(&DEVICE_HUNG))
         .or_else(|| parsed.signals.shader_replace.then_some(&SHADER_REPLACE))
         .or_else(|| parsed.signals.cache.then_some(&CACHE))
@@ -1590,13 +1643,18 @@ fn causes_of(parsed: &Parsed) -> Vec<Cause> {
     }
     for code in &parsed.codes {
         if let Some(value) = u32::from_str_radix(code.trim_start_matches("0x"), 16).ok()
-            && let Some(advice) = advice_for_code(value)
+            && let Some(advice) = advice_for_code(value, parsed.signals.heap_capacity)
         {
             push_other(&mut out, advice, suppress_breakpoint, suppress_access_violation);
         }
     }
     if parsed.signals.device_removed {
-        push_other(&mut out, &DEVICE_REMOVED, suppress_breakpoint, suppress_access_violation);
+        push_other(
+            &mut out,
+            device_removal_advice(parsed),
+            suppress_breakpoint,
+            suppress_access_violation,
+        );
     }
     if parsed.signals.device_hung {
         push_other(&mut out, &DEVICE_HUNG, suppress_breakpoint, suppress_access_violation);
@@ -1646,27 +1704,35 @@ fn push_cause(out: &mut Vec<Cause>, advice: &'static Advice, confidence: &'stati
     }
 }
 
-fn amd_compiler_crash(parsed: &Parsed) -> bool {
-    if parsed
+fn amd_compiler_module(parsed: &Parsed) -> bool {
+    let module = parsed
         .fault
         .as_ref()
         .and_then(|frame| frame.module.as_deref())
-        .is_some_and(|module| module.to_ascii_lowercase().contains("amdxc64"))
-    {
-        return true;
-    }
-    let gpu = parsed
-        .gpu_device
-        .as_deref()
-        .or(parsed.gpu.as_deref())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    gpu.contains("rx 9060") || gpu.contains("rx 9070")
+        .or_else(|| {
+            parsed
+                .frames
+                .first()
+                .and_then(|frame| frame.module.as_deref())
+        });
+    module.is_some_and(|module| module.to_ascii_lowercase().contains("amdxc64"))
 }
 
-fn advice_for_code(code: u32) -> Option<&'static Advice> {
+fn device_removal_advice(parsed: &Parsed) -> &'static Advice {
+    if parsed.signals.heap_capacity {
+        &DEVICE_REMOVED_HEAP
+    } else {
+        &DEVICE_REMOVED
+    }
+}
+
+fn advice_for_code(code: u32, heap_capacity: bool) -> Option<&'static Advice> {
     match code {
-        0x887A_0005 => Some(&DEVICE_REMOVED),
+        0x887A_0005 => Some(if heap_capacity {
+            &DEVICE_REMOVED_HEAP
+        } else {
+            &DEVICE_REMOVED
+        }),
         0x887A_0006 => Some(&DEVICE_HUNG),
         0xC000_0005 => Some(&ACCESS_VIOLATION),
         0xC000_0409 => Some(&ABORT),
@@ -1933,6 +1999,7 @@ fn render_json(report: &Report) -> String {
         ("device_removed", Json::Bool(report.signals.device_removed)),
         ("device_hung", Json::Bool(report.signals.device_hung)),
         ("dred", Json::Bool(report.signals.dred)),
+        ("heap_capacity", Json::Bool(report.signals.heap_capacity)),
         ("card_wait", Json::Bool(report.signals.card_wait)),
         ("stall", Json::Bool(report.signals.stall)),
         ("cache", Json::Bool(report.signals.cache)),
@@ -2272,7 +2339,7 @@ mod tests {
     }
 
     #[test]
-    fn amd_compiler_crash_is_named_and_the_generic_one_is_suppressed() {
+    fn amd_compiler_crash_is_named_only_when_the_module_is_named() {
         let module = analyze(&loaded(&[
             ("logs/play.log", &play(-1073741819, "")),
             (
@@ -2288,6 +2355,7 @@ mod tests {
         );
         assert!(module.causes[0].advice.title.contains("amdxc64"));
 
+        // An AMD GPU name alone does not identify the crash module.
         let gpu = analyze(&loaded(&[(
             "logs/play.log",
             &play(
@@ -2297,9 +2365,67 @@ mod tests {
         )]));
         assert_eq!(
             cause_ids(&gpu),
-            vec!["amd-access-violation"],
+            vec!["access-violation"],
             "{:?}",
             cause_ids(&gpu)
+        );
+        assert!(!gpu.causes[0].advice.title.contains("amdxc64"));
+
+        // A crash in a non-AMD module is generic too.
+        let other = analyze(&sample("0xC0000005", -1073741819, "0x1234"));
+        assert_eq!(
+            cause_ids(&other),
+            vec!["access-violation"],
+            "{:?}",
+            cause_ids(&other)
+        );
+    }
+
+    #[test]
+    fn generic_device_removed_does_not_assert_the_shader_heap() {
+        let report = analyze(&sample("0x887A0005", -2005270523, "0x1234"));
+        assert_eq!(cause_ids(&report), vec!["device-removed"]);
+        let advice = report.causes[0].advice;
+        assert!(!advice.cause.to_ascii_lowercase().contains("512 mib"));
+        assert!(
+            !advice
+                .steps
+                .iter()
+                .any(|step| step.contains("nv-profile --mb"))
+        );
+        assert!(
+            advice
+                .steps
+                .iter()
+                .any(|step| step.contains("LARP_D3D12_DRED=1"))
+        );
+        assert!(advice.cause.contains("generic"));
+    }
+
+    #[test]
+    fn confirmed_heap_pressure_selects_the_shader_heap_advice() {
+        let report = analyze(&loaded(&[
+            (
+                "logs/play.log",
+                &play(
+                    -2005270523,
+                    "larp: host GPU failure: host GPU device removed after 1 submissions; no list was in flight and no page fault: the device was removed outside our command lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                ),
+            ),
+            (
+                "data/7952987A/crashes.log",
+                &crash("0x887A0005", "0x1234"),
+            ),
+        ]));
+        assert!(report.signals.heap_capacity);
+        assert_eq!(cause_ids(&report), vec!["device-removed-heap"]);
+        let advice = report.causes[0].advice;
+        assert!(advice.cause.contains("512 MiB"));
+        assert!(
+            advice
+                .steps
+                .iter()
+                .any(|step| step.contains("nv-profile --mb 2048"))
         );
     }
 
@@ -2341,7 +2467,7 @@ mod tests {
         assert!(ids.contains(&"device-removed"), "{ids:?}");
         assert!(!ids.contains(&"breakpoint"), "{ids:?}");
         assert_eq!(ids.len(), 2, "{ids:?}");
-        assert_eq!(report.causes[1].confidence, "medium");
+        assert_eq!(report.causes[1].confidence, "low");
 
         let markdown = render_markdown(&report);
         assert_eq!(markdown.matches("### Primary cause:").count(), 1, "{markdown}");
