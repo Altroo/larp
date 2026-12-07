@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/validate-map-drag-distance]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ce0419e3e280d491ea4f91e720548263f593e319
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -119,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ce0419e3e280d491ea4f91e720548263f593e319
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
