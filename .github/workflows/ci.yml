@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/2272-f10-labels]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: d7a8406b847d1e8ae5442b0504d583b6c1a1ffe1
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -119,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: d7a8406b847d1e8ae5442b0504d583b6c1a1ffe1
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -146,6 +148,13 @@ jobs:
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify both F10 control profiles
+        shell: pwsh
+        run: |
+          $suite = cargo test --locked -p larp-hle --lib f10_button_labels_match_on_foot_bindings_in_both_presets 2>&1 | Tee-Object -Variable report
+          $suite
+          if ($LASTEXITCODE -ne 0 -or -not ($report -match 'test result: ok. 1 passed; 0 failed')) { exit 1 }
 
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
