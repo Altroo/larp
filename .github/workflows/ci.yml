@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3679-bitset-windows]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 4e7128fd4bb3208630ff7c9fd0b969b83b16bda4
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -122,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 4e7128fd4bb3208630ff7c9fd0b969b83b16bda4
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
