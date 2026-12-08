@@ -13128,17 +13128,13 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
-            let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
-            } else {
-                0
+            // The supported explicit-gradient opcodes use f32 derivatives. A16
+            // packs the coordinates and clamp; only G16 opcodes pack derivatives.
+            let coord_base = if op == 63 { first + 2 * grads } else { first };
+            let gradient = |l: &mut Self, axis: usize, k: usize| -> Result<V, Why> {
+                let bits = addr_u32(l, first + axis * grads + k)?;
+                Ok(l.as_float(bits))
             };
-            let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
                     let f = l.s.t.f32;
@@ -13356,8 +13352,7 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = gradient(self, axis, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -13384,10 +13379,8 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = gradient(self, 0, k)?;
+                        g[3 + k] = gradient(self, 1, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -15440,7 +15433,7 @@ mod int_image_load_tests {
         ]
     }
 
-    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+    fn image_test_program(body: &[u32]) -> NativeProgram {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -15450,12 +15443,11 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 8,
@@ -15512,14 +15504,17 @@ mod int_image_load_tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
+        }
+    }
+
+    fn lower_test_cs(native: &NativeProgram) -> Vec<u8> {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let stage_io = io::raise(&p, native).expect("io::raise");
         let lowered = super::lower(&super::Parts {
-            native: &native,
+            native,
             p: &p,
             st: &st,
             io: &stage_io,
@@ -15531,6 +15526,72 @@ mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        let words = [load.as_slice(), body].concat();
+        lower_test_cs(&image_test_program(&words))
+    }
+
+    #[test]
+    fn a16_sample_d_reads_coordinates_after_both_full_width_gradients() {
+        let sample = |wave64, opcode_word: u32, tail: Option<u32>, coordinate_reg: u8| {
+            // s12: sampler table -> s[24:27]; v1..v4: the four f32 gradients.
+            let mut body = vec![s_mov_b32(13, 0x80)];
+            body.extend(s_load_dwordx4(24, 12));
+            // Both packed f16 coordinate pairs are present in both shaders.
+            body.extend([vop1(1, 5, 255), 0x3c00_3800, vop1(1, 6, 255), 0x3400_3000]);
+            // NSA image_sample_d[_cl] v0, [v1,v2,v3,v4,vN,...], s[16:23], s[24:27], a16.
+            body.extend([
+                opcode_word,
+                0x40c4_0001,
+                (u32::from(coordinate_reg) << 24) | 0x0004_0302,
+            ]);
+            body.extend(tail);
+            let mut native = image_test_program(&body);
+            native.wave64 = wave64;
+            native.layout.push(RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 12,
+                slot: 3,
+            });
+            native.used.push(UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 12,
+                slot: 3,
+            });
+            native.io = StageIo::Cs(ComputeIo {
+                rsrc2: 13 << 1,
+                threads: [1, 1, 1],
+            });
+            super::super::shader::recording(|| lower_test_cs(&native))
+        };
+        for wave64 in [false, true] {
+            for (opcode, tail, halves) in [
+                (0xf088_010a, None, 2),    // 2D
+                (0xf08c_010c, Some(3), 3), // 2D with clamp
+                (0xf088_011c, Some(2), 3), // cube
+                (0xf08c_011c, Some(2), 4), // cube with clamp
+            ] {
+                let (first, ops) = sample(wave64, opcode, tail, 5);
+                let (second, _) = sample(wave64, opcode, tail, 6);
+                assert!(
+                    first != second,
+                    "changing the coordinate VGPR must change {opcode:#x}"
+                );
+                // Only coordinates and a consumed clamp require f16 widening.
+                let widened = ops.iter().filter(|s| s.as_str() == "legacyF16ToF32").count();
+                assert!(widened <= halves, "unexpected gradient widening for {opcode:#x}");
+            }
+        }
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
