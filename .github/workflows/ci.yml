@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3726-ia-measure]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -123,6 +123,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: 93b05cb35c37170c222f53eacde51722feb8d1f6
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
@@ -149,6 +150,13 @@ jobs:
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
+
+      - name: Measure parent and PR input-assembler calls on D3D12 WARP
+        shell: bash
+        run: |
+          git show "${GITHUB_SHA}:ia-measure.py" > "$RUNNER_TEMP/ia-measure.py"
+          git show "${GITHUB_SHA}:ia-probe.rs" > "$RUNNER_TEMP/ia-probe.rs"
+          python "$RUNNER_TEMP/ia-measure.py" 06c7b8573e2062678a3f8ee3e463ee9abffc2d48 93b05cb35c37170c222f53eacde51722feb8d1f6
 
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
