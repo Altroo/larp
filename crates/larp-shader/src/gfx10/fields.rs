@@ -778,8 +778,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`; the
-/// derivatives alone are also packed in pairs in the `_g16` forms.
+/// coordinates, then LOD/clamp/mip. A16 packs coordinates and LOD/clamp/mip;
+/// the G16 opcode independently packs each direction of derivatives.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -801,7 +801,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
-    let mut g16 = a16;
+    let mut g16 = false;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -843,11 +843,25 @@ mod operand_count_tests {
         assert_eq!(image_addr_dwords("image_sample_d", DIM_3D, false), 9);
         assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_3D, false), 7);
         assert_eq!(image_addr_dwords("image_sample_c_d_g16", DIM_2D, false), 5);
-        // With a16 the derivatives were packed already.
-        assert_eq!(
-            image_addr_dwords("image_sample_d_g16", DIM_2D, true),
-            image_addr_dwords("image_sample_d", DIM_2D, true)
-        );
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, true), 5);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, true), 3);
+    }
+
+    #[test]
+    fn a16_coordinates_keep_full_gradients_without_g16() {
+        // GFX10.3: image_sample_d v10, [v1,v7,v5,v9,v11], s[0:7], s[8:11]
+        // dmask:0x1 dim:SQ_RSRC_IMG_2D a16, followed by s_endpgm.
+        let words = [0xf088_010au32, 0x4040_0a01, 0x0b09_0507, 0xbf81_0000];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let list = crate::gfx10::decode(&code).unwrap();
+        assert_eq!(list[0].name(), Some("image_sample_d"));
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        for wave64 in [false, true] {
+            let Fields::Image { addr, .. } = list[0].fields(wave64) else {
+                panic!("expected image operands");
+            };
+            assert_eq!(addr, [1, 7, 5, 9, 11].map(|r| vector(r, 1)));
+        }
     }
 
     fn ds_data_operands(opcode: u32) -> usize {
