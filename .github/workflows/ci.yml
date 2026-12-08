@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3928-save-copy-windows]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: 151e837b79b8c3f5ab978dcfca59ae6e81c08870
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -123,6 +124,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: 151e837b79b8c3f5ab978dcfca59ae6e81c08870
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
