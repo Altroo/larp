@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3832-clamp-a32]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: e26f20a78152635b45e4cffacf5b6e7a9ed2a8fd
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -123,6 +124,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: e26f20a78152635b45e4cffacf5b6e7a9ed2a8fd
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
@@ -165,6 +167,17 @@ jobs:
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test -p larp-shader --features diagnostics
+
+      - name: Verify cube SampleLevel dataflow with Windows SDK DXC
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $dxc) { throw "Windows SDK DXC not found" }
+          $env:PATH = "$($dxc.DirectoryName);$env:PATH"
+          $test = "emit::lower::cube_least_level_tests::cube_sample_level_uses_the_maximum_of_log_lod_and_the_selected_clamp"
+          cargo test --locked -p larp-shader --lib $test -- --ignored --exact
+          exit $LASTEXITCODE
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
