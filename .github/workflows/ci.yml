@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3768-display-awake]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
