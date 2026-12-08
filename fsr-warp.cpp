@@ -43,7 +43,8 @@ int main() try {
     D3D12_RESOURCE_DESC1 tex{};tex.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;tex.Width=tex.Height=16;
     tex.DepthOrArraySize=tex.MipLevels=1;tex.Format=DXGI_FORMAT_R8G8B8A8_UNORM;tex.SampleDesc.Count=1;
     tex.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    for(auto& t:textures)check(dev->CreateCommittedResource3(&heap,D3D12_HEAP_FLAG_NONE,&tex,D3D12_BARRIER_LAYOUT_RENDER_TARGET,nullptr,nullptr,0,nullptr,IID_PPV_ARGS(&t)), "test texture");
+    D3D12_CLEAR_VALUE clear{};clear.Format=tex.Format;clear.Color[3]=1.0f;
+    for(auto& t:textures)check(dev->CreateCommittedResource3(&heap,D3D12_HEAP_FLAG_NONE,&tex,D3D12_BARRIER_LAYOUT_RENDER_TARGET,&clear,nullptr,0,nullptr,IID_PPV_ARGS(&t)), "test texture");
     ComPtr<ID3D12CommandAllocator> alloc;check(dev->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&alloc)),"allocator");
     ComPtr<ID3D12GraphicsCommandList7> list;
     check(dev->CreateCommandList(0,q.Type,alloc.Get(),nullptr,IID_PPV_ARGS(&list)),"command list");
@@ -51,7 +52,7 @@ int main() try {
     check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rtv)),"RTV heap");
     auto target=rtv->GetCPUDescriptorHandleForHeapStart();
     dev->CreateRenderTargetView(textures[0].Get(),nullptr,target);
-    const float color[]={0,0,0,1};list->ClearRenderTargetView(target,color,0,nullptr);
+    list->ClearRenderTargetView(target,clear.Color,0,nullptr);
     unsigned count=0,slot=0,from=0,to=0;
     while(trace>>slot>>from>>to) {
         if(slot>=textures.size())throw std::runtime_error("invalid slot");
@@ -78,5 +79,5 @@ int main() try {
             if(m->Severity==D3D12_MESSAGE_SEVERITY_WARNING)++warnings;else ++errors;}
     }
     std::cout<<"WARP + D3D12 Debug Layer: "<<count<<" enhanced texture barriers executed, "<<errors<<" errors, "<<warnings<<" warnings."<<std::endl;
-    return errors!=0;
+    return errors!=0||warnings!=0;
 } catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}
