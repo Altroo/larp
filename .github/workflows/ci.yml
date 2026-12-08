@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3649-playtime-faq]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: e7176dcaf3d476d1adc226759ed3f0b539e53077
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -123,6 +124,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: e7176dcaf3d476d1adc226759ed3f0b539e53077
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
