@@ -136,8 +136,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Count of objects currently stored in [`RETIRED`] and [`RETIRED_RELEASE`],
 /// updated under their mutexes so [`retired_waiting`] can return `0` lock-free
 /// when truly idle.
@@ -458,7 +457,12 @@ fn stamp_ready_retirements(
                 ready_retired
             } else {
                 let count = ready_retired.len();
-                retired.entry(stamp).or_default().extend(ready_retired);
+                insert_retirement_batch(
+                    &mut retired,
+                    stamp,
+                    ready_retired.into_iter().map(|object| (stamp, object)),
+                    |entry: &(u64, Retired)| entry.0,
+                );
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -472,8 +476,13 @@ fn stamp_ready_retirements(
                 ready_release
             } else {
                 let count = ready_release.len();
-                retired.entry(stamp).or_default().extend(
-                    ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)),
+                insert_retirement_batch(
+                    &mut retired,
+                    stamp,
+                    ready_release
+                        .into_iter()
+                        .map(|(_, bytes, object)| (stamp, bytes, object)),
+                    |entry: &ReleaseEntry| entry.0,
                 );
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
@@ -1610,7 +1619,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.entry(started).or_default().push(Retired(Box::new(object)));
+            insert_retirement(
+                &mut retired,
+                (started, Retired(Box::new(object))),
+                |entry| entry.0,
+            );
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1625,12 +1638,152 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<ReleaseEntry>>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Inserts a retirement batch by submission stamp. Equal stamps stay together;
+/// their relative order is immaterial because all are released at the same fence.
+fn insert_retirement_batch<T>(
+    entries: &mut Vec<T>,
+    at: u64,
+    batch: impl IntoIterator<Item = T>,
+    stamp: impl Fn(&T) -> u64,
+) {
+    let index = entries.partition_point(|old| stamp(old) <= at);
+    entries.splice(
+        index..index,
+        batch.into_iter().map(|entry| {
+            debug_assert_eq!(stamp(&entry), at);
+            entry
+        }),
+    );
+}
+
+/// Inserts one retirement without allocating a per-stamp container.
+fn insert_retirement<T>(entries: &mut Vec<T>, entry: T, stamp: impl Fn(&T) -> u64) {
+    let at = stamp(&entry);
+    let index = entries.partition_point(|old| stamp(old) <= at);
+    entries.insert(index, entry);
+}
+
+/// Moves the contiguous prefix whose fence has completed out of the queue.
+/// The caller drops it after releasing the queue mutex.
+fn take_retired_through<T>(
+    entries: &mut Vec<T>,
+    finished: u64,
+    stamp: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    let end = entries.partition_point(|entry| stamp(entry) <= finished);
+    entries.drain(..end).collect()
+}
+
+#[cfg(test)]
+mod retirement_batch_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn flat_batches_account_for_capacity_and_per_stamp_container_overhead() {
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct RetiredPayload([usize; 2]);
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct ReleasePayload([usize; 4]);
+
+        assert_eq!(
+            std::mem::size_of::<Retired>(),
+            std::mem::size_of::<RetiredPayload>()
+        );
+        assert_eq!(
+            std::mem::size_of::<ReleaseEntry>(),
+            std::mem::size_of::<ReleasePayload>()
+        );
+        assert_eq!(std::mem::size_of::<Vec<RetiredPayload>>(), 24);
+        assert_eq!(std::mem::size_of::<Vec<ReleasePayload>>(), 24);
+
+        fn compare<T: Default>(
+            capacity: usize,
+            flat_item: usize,
+            expected_flat: usize,
+            expected_grouped: usize,
+        ) {
+            let mut grouped = BTreeMap::<u64, Vec<T>>::new();
+            for stamp in 0..capacity {
+                let entries = vec![T::default()];
+                grouped.insert(stamp as u64, entries);
+            }
+            let grouped_capacity = grouped.values().map(Vec::capacity).sum::<usize>();
+            assert_eq!(grouped.len(), capacity);
+            assert_eq!(grouped_capacity, capacity);
+
+            let mut flat = Vec::<(u64, T)>::with_capacity(capacity);
+            flat.extend((0..capacity).map(|stamp| (stamp as u64, T::default())));
+            assert_eq!(flat.len(), capacity);
+            assert_eq!(flat.capacity(), capacity);
+            let flat_bytes = flat.capacity() * flat_item;
+            let grouped_known_bytes = grouped.len() * std::mem::size_of::<(u64, Vec<T>)>()
+                + grouped_capacity * std::mem::size_of::<T>();
+
+            assert_eq!(flat_bytes, expected_flat);
+            assert_eq!(grouped_known_bytes, expected_grouped);
+        }
+
+        // These are the added capacities from the two fixed descriptor logs.
+        // This exact accounting includes entry storage and per-stamp Vec headers;
+        // BTreeMap node slack and allocator size-class rounding are implementation-specific.
+        for (capacity, retired_flat, retired_grouped, release_flat, release_grouped) in [
+            (49_152, 1_179_648, 2_359_296, 1_572_864, 3_145_728),
+            (61_440, 1_474_560, 2_949_120, 1_966_080, 3_932_160),
+        ] {
+            compare::<RetiredPayload>(capacity, 24, retired_flat, retired_grouped);
+            compare::<ReleasePayload>(capacity, 32, release_flat, release_grouped);
+            assert_eq!(
+                retired_grouped - retired_flat,
+                capacity * std::mem::size_of::<Vec<RetiredPayload>>()
+            );
+            assert_eq!(
+                release_grouped - release_flat,
+                capacity
+                    * (std::mem::size_of::<Vec<ReleasePayload>>() + std::mem::size_of::<u64>())
+            );
+            println!(
+                "{capacity} entries: retired flat {retired_flat} B vs grouped {retired_grouped} B (+{} B); release flat {release_flat} B vs grouped {release_grouped} B (+{} B)",
+                retired_grouped - retired_flat,
+                release_grouped - release_flat
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_order_and_duplicate_stamps_drain_as_a_sorted_prefix() {
+        let mut entries = Vec::new();
+        insert_retirement(&mut entries, (7, 'a'), |entry| entry.0);
+        insert_retirement(&mut entries, (3, 'b'), |entry| entry.0);
+        insert_retirement_batch(&mut entries, 7, [(7, 'c'), (7, 'd')], |entry| entry.0);
+        insert_retirement(&mut entries, (5, 'e'), |entry| entry.0);
+        insert_retirement(&mut entries, (3, 'f'), |entry| entry.0);
+
+        assert_eq!(
+            entries,
+            [(3, 'b'), (3, 'f'), (5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
+        assert_eq!(
+            take_retired_through(&mut entries, 3, |entry| entry.0),
+            [(3, 'b'), (3, 'f')]
+        );
+        assert_eq!(entries, [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]);
+        assert!(take_retired_through(&mut entries, 4, |entry| entry.0).is_empty());
+        assert_eq!(
+            take_retired_through(&mut entries, u64::MAX, |entry| entry.0),
+            [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
+        assert!(entries.is_empty());
+    }
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
@@ -1661,7 +1814,11 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.entry(started).or_default().push((started, bytes, Box::new(object)));
+            insert_retirement(
+                &mut retired,
+                (started, bytes, Box::new(object)),
+                |entry: &ReleaseEntry| entry.0,
+            );
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1706,41 +1863,22 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done = {
+    let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            std::collections::BTreeMap::new()
-        } else {
-            let done = if finished == u64::MAX {
-                std::mem::take(&mut *retired)
-            } else {
-                let keep = retired.split_off(&(finished + 1));
-                std::mem::replace(&mut *retired, keep)
-            };
-            let count = done.values().map(Vec::len).sum::<usize>();
-            if count != 0 {
-                RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
-            }
-            done
+        let done = take_retired_through(&mut retired, finished, |entry| entry.0);
+        if !done.is_empty() {
+            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }
+        done
     };
-    drop(done.into_values().flatten());
+    drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
+        let ready = take_retired_through(&mut retired, finished, |entry: &ReleaseEntry| entry.0);
+        if !ready.is_empty() {
+            RETIRED_QUEUED.fetch_sub(ready.len(), Ordering::SeqCst);
         }
-        let ready = if finished == u64::MAX {
-            std::mem::take(&mut *retired)
-        } else {
-            let keep = retired.split_off(&(finished + 1));
-            std::mem::replace(&mut *retired, keep)
-        };
-        let count = ready.values().map(Vec::len).sum::<usize>();
-        if count != 0 {
-            RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
-        }
-        ready.into_values().flatten().collect()
+        ready
     };
     if release_done.is_empty() {
         return;
@@ -1829,18 +1967,8 @@ pub(crate) fn retired_waiting() -> usize {
         let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         win.pending_retired.len() + win.pending_release.len()
     };
-    let retired = RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .map(Vec::len)
-        .sum::<usize>();
-    let release = RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .map(Vec::len)
-        .sum::<usize>();
+    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
     retired + release + pending
 }
 
