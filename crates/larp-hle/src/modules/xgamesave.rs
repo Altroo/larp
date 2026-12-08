@@ -332,10 +332,10 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
         ("second copy", Source::Kept(old.clone())),
     ];
     let manifest_len = manifest("slot", "", &["new", "first copy", "linked", "second copy"]).len();
-    let link = |from: &Path, to: &Path| {
+    let link = |_: &Path, to: &Path| {
         if to.ends_with("2") {
-            // Model a successful link even on filesystems without hard links.
-            std::fs::copy(from, to).map(drop)
+            // Stand in for a directory entry that needs no new blob data.
+            std::fs::File::create_new(to).map(drop)
         } else {
             Err(std::io::ErrorKind::Unsupported.into())
         }
@@ -353,7 +353,8 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     let staged = root.join("fits");
     std::fs::create_dir(&staged).unwrap();
     stage_kept(&staged, &blobs, manifest_len, link, |_| needed).unwrap();
-    for i in 1..=3 {
+    assert_eq!(std::fs::metadata(staged.join("2")).unwrap().len(), 0);
+    for i in [1, 3] {
         assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
     }
     std::fs::remove_dir_all(root).unwrap();
