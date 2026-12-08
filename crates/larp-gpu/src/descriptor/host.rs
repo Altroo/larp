@@ -103,8 +103,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -222,12 +221,19 @@ fn set_run(taken: &mut [u64], first: usize, n: usize, take: bool) -> u32 {
 }
 
 /// Takes the first run of `n` free slots of a ring of `size` slots, looked
-/// for from `*next` on and then from the start (a run does not wrap past
-/// the end, and does not pass `*next`): its first slot. `*next` is left
+/// for from `*next` on and then from the start (a run may cross `*next`
+/// but cannot wrap past the physical end): its first slot. `*next` is left
 /// behind the run.
 fn take_run(taken: &mut [u64], next: &mut u32, size: usize, n: usize) -> Option<usize> {
     let from = *next as usize;
-    let first = free_run(taken, n, from, size).or_else(|| free_run(taken, n, 0, from))?;
+    let first = free_run(taken, n, from, size).or_else(|| {
+        if from == 0 {
+            return None;
+        }
+        // A run starting just before the cursor may need another n - 1 slots.
+        let end = from.saturating_add(n.saturating_sub(1)).min(size);
+        free_run(taken, n, 0, end)
+    })?;
     set_run(taken, first, n, true);
     *next = ((first + n) % size) as u32;
     Some(first)
@@ -5599,9 +5605,23 @@ mod tests {
         }
     }
 
-    /// The ring of dynamic slots as it was before the bit words: a `bool`
-    /// a slot, searched a slot at a time from `next` on and then from the
-    /// start.
+    #[test]
+    fn an_empty_ring_can_take_a_run_across_its_cursor_and_word_boundary() {
+        let size = 131usize;
+        let mut next = 0;
+        let mut taken = vec![0; size.div_ceil(64)];
+        assert_eq!(take_run(&mut taken, &mut next, size, 65), Some(0));
+
+        let pool = Mutex::new((next, taken));
+        drop(give_back::<()>(&pool, &[], 0, size as u32, 0, 65, |given| assert_eq!(given, 65)));
+        let (mut next, mut taken) = pool.into_inner().unwrap();
+        assert_eq!(next, 65);
+        assert_eq!(take_run(&mut taken, &mut next, size, 128), Some(0));
+        assert_eq!(next, 128);
+    }
+
+    /// First-fit reference: consider each possible start in cursor order
+    /// and check whether all slots of the run are free.
     struct RingBySlot {
         taken: Vec<bool>,
         next: u32,
@@ -5610,21 +5630,11 @@ mod tests {
     impl RingBySlot {
         fn take(&mut self, n: usize) -> Option<usize> {
             let size = self.taken.len();
-            let starts = (self.next as usize..size).chain(0..self.next as usize);
-            let (mut run, mut found, mut last) = (0, None, usize::MAX);
-            for at in starts {
-                // A run cannot wrap past the end.
-                if at != last.wrapping_add(1) {
-                    run = 0;
-                }
-                last = at;
-                run = if self.taken[at] { 0 } else { run + 1 };
-                if run == n {
-                    found = Some(at + 1 - n);
-                    break;
-                }
-            }
-            let first = found?;
+            let last_start = size.checked_sub(n)?;
+            let next = self.next as usize;
+            let first = (next..size).chain(0..next).find(|&at| {
+                at <= last_start && !self.taken[at..at + n].contains(&true)
+            })?;
             self.taken[first..first + n].fill(true);
             self.next = ((first + n) % size) as u32;
             Some(first)
