@@ -36,6 +36,8 @@ class LauncherFrameRateTests(unittest.TestCase):
             ("missing key", "stream_budget = default", "<unset>"),
             ("commented", ";frame_rate = 60", "<unset>"),
             ("default", "frame_rate = default", "<unset>"),
+            ("15 FPS", "frame_rate = 15", "15"),
+            ("20 FPS", "frame_rate = 20", "20"),
             ("30 FPS", "frame_rate = 30", "30"),
             ("40 FPS", "frame_rate = 40", "40"),
             ("stock 60 FPS", stock_options, "60"),
