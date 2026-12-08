@@ -1,0 +1,38 @@
+name: PR 3832 cube sample DXC verification
+
+on:
+  push:
+    branches: [ci/3832-exact-c76c303]
+
+permissions:
+  contents: read
+
+jobs:
+  cube-sample:
+    name: Cube sample DXIL on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: c76c303bd5f7c89b29960303dd1b11f971be2e05
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify the selected clamp in emitted DXIL
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          if ($sha -ne "c76c303bd5f7c89b29960303dd1b11f971be2e05") { throw "Unexpected checkout $sha" }
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $dxc) { throw "Windows SDK DXC not found" }
+          $env:PATH = "$($dxc.DirectoryName);$env:PATH"
+          Write-Host "Upstream $sha / DXC $($dxc.FullName) / version $($dxc.VersionInfo.FileVersion)"
+          $suite = "emit::lower::cube_least_level_tests"
+          cargo test --locked -p larp-shader --lib "${suite}::a_cube_sample_with_gradients_applies_its_least_level" -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-shader --lib "${suite}::cube_sample_level_uses_the_maximum_of_log_lod_and_the_selected_clamp" -- --ignored --exact
+          exit $LASTEXITCODE
