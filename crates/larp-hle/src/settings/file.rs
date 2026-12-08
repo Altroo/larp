@@ -3,6 +3,7 @@
 //! changed from the menu replaces its one line and every comment stays.
 
 use larp_game::settings::{Page, SETTINGS, Setting, When};
+use std::borrow::Cow;
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -13,7 +14,7 @@ pub(super) struct File {
 pub(super) struct Entry<'a> {
     pub(super) line: usize,
     pub(super) key: &'a str,
-    pub(super) value: &'a str,
+    pub(super) value: Cow<'a, str>,
 }
 
 /// A `key = value` line's value (the text after `=`) split into the value
@@ -22,45 +23,60 @@ pub(super) struct Entry<'a> {
 /// As before, a `;` or `#` anywhere in a plain value starts a comment
 /// (`x;note`, `x ; note`). A value in double quotes is read up to its
 /// closing quote, so it can hold either: `"D:\My #1 games\cache" ; mine` is
-/// the folder and a comment. The closing quote is the last quote followed
-/// only by spaces or a comment, so a value may hold quotes itself
-/// (`""a" b"` is `"a" b`). A value with no such quote (`"a"junk`, `"no end`)
-/// is read the plain way, whole up to its comment. The menu's save writes
-/// quotes itself when a value needs them ([`written`]), and what it writes
-/// always reads back.
-fn split_value(value: &str) -> (&str, Option<usize>) {
+/// the folder and a comment. A doubled quote inside a quoted value means
+/// one literal quote. Stop at the first closing quote so the comment can
+/// contain any text. Without a closing quote, use the plain-value rule.
+fn split_value(value: &str) -> (Cow<'_, str>, Option<usize>) {
     let start = value.len() - value.trim_start().len();
-    if let Some(rest) = value[start..].strip_prefix('"')
-        && let Some(end) = rest.rmatch_indices('"').map(|(at, _)| at).find(|&at| ends_value(&rest[at + 1..]))
-    {
-        let after = start + 1 + end + 1;
-        let comment = value[after..].find([';', '#']).map(|at| after + at);
-        return (&rest[..end], comment);
+    if let Some(rest) = value[start..].strip_prefix('"') {
+        let mut markers = rest.match_indices(['"', ';', '#']).peekable();
+        let mut escaped = false;
+        let mut bare_quote = false;
+        while let Some((end, marker)) = markers.next() {
+            if marker != "\"" {
+                // Once an unescaped quote is followed by junk, a comment
+                // ends the plain value. Never search inside that comment.
+                if bare_quote {
+                    break;
+                }
+                continue;
+            }
+            if markers.next_if(|&(next, s)| next == end + 1 && s == "\"").is_some() {
+                escaped = true;
+                continue;
+            }
+            let tail = rest[end + 1..].trim_start();
+            if tail.is_empty() || tail.starts_with([';', '#']) {
+                let raw = &rest[..end];
+                let value_text = if escaped {
+                    Cow::Owned(raw.replace("\"\"", "\""))
+                } else {
+                    Cow::Borrowed(raw)
+                };
+                let comment = (!tail.is_empty()).then_some(value.len() - tail.len());
+                return (value_text, comment);
+            }
+            // Keep accepting a bare interior quote in e.g. `""a" b"`.
+            bare_quote = true;
+        }
     }
     let comment = value.find([';', '#']);
-    (value[..comment.unwrap_or(value.len())].trim(), comment)
-}
-
-/// Whether `after`, the text after a quote, lets that quote close a quoted
-/// value: nothing but spaces, or spaces and then a comment.
-fn ends_value(after: &str) -> bool {
-    let t = after.trim_start();
-    t.is_empty() || t.starts_with([';', '#'])
+    (value[..comment.unwrap_or(value.len())].trim().into(), comment)
 }
 
 /// `value` as the menu's save writes it: in double quotes when, written
 /// plain, it would not read back as itself (a `;` or `#` in it, spaces at
 /// either end, or a leading quote).
-fn written(value: &str) -> std::borrow::Cow<'_, str> {
+fn written(value: &str) -> Cow<'_, str> {
     if value.contains([';', '#']) || value.trim() != value || value.starts_with('"') {
-        format!("\"{value}\"").into()
+        format!("\"{}\"", value.replace('"', "\"\"")).into()
     } else {
         value.into()
     }
 }
 
 /// A line's key and value, if it is a `key = value` line.
-fn entry(line: &str) -> Option<(&str, &str)> {
+fn entry(line: &str) -> Option<(&str, Cow<'_, str>)> {
     let t = line.trim();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
         return None;
@@ -266,7 +282,7 @@ pub(super) fn default_text() -> String {
          \n\
          ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
          ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
-         ; cannot be written here (the variable takes any).\n\
+         ; goes in double quotes.\n\
          ; Values: default, a folder's path. Takes effect at the next start. LARP_PIPELINE_CACHE_DIR wins over it.\n\
          pipeline_cache_dir = default\n\
          \n\
@@ -282,13 +298,18 @@ pub(super) fn default_text() -> String {
 mod tests {
     use super::*;
 
+    fn assert_entries(file: &File, expected: &[(&str, &str)]) {
+        let entries: Vec<_> = file.entries().collect();
+        let values: Vec<_> = entries.iter().map(|e| (e.key, e.value.as_ref())).collect();
+        assert_eq!(values, expected);
+    }
+
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {
         // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
         // start the file with U+FEFF.
         let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
+        assert_entries(&file, &[("upscaler", "fsr"), ("reflex", "on")]);
         assert_eq!(file.strays().count(), 0);
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
@@ -298,9 +319,7 @@ mod tests {
     #[test]
     fn an_old_key_is_read_and_saved_as_the_current_one() {
         let mut file = File::parse("[untested]\ntex_lod_scale_buildings = 0.75 ; mine\nlod_scale = 2\n");
-        let keys: Vec<(String, String)> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
-        assert_eq!(keys[0], ("texture_distance_buildings".to_owned(), "0.75".to_owned()));
-        assert_eq!(keys[1], ("object_detail_distance".to_owned(), "2".to_owned()));
+        assert_entries(&file, &[("texture_distance_buildings", "0.75"), ("object_detail_distance", "2")]);
         file.set("texture_distance_buildings", "1", Page::Untested);
         assert_eq!(
             file.text(),
@@ -311,8 +330,7 @@ mod tests {
     #[test]
     fn a_plain_value_ends_at_its_first_semicolon_or_hash_as_before() {
         let file = File::parse("[picture]\na = x;note\nb = x#note\nc = x ; note\nd = ; nothing\ne = D:\\C# games\n");
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("a", "x"), ("b", "x"), ("c", "x"), ("d", ""), ("e", "D:\\C")]);
+        assert_entries(&file, &[("a", "x"), ("b", "x"), ("c", "x"), ("d", ""), ("e", "D:\\C")]);
     }
 
     #[test]
@@ -328,10 +346,9 @@ mod tests {
             "g = \"a\"junk ; j\n",
             "h = a\"b\n",
         ));
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(
-            entries,
-            [
+        assert_entries(
+            &file,
+            &[
                 ("a", "D:\\My #1 games\\cache"),
                 ("b", "E:\\a ; b"),
                 ("c", "D:\\C# games"),
@@ -347,16 +364,51 @@ mod tests {
     }
 
     #[test]
+    fn saving_a_cache_folder_preserves_quotes_in_the_existing_comment() {
+        let key = "pipeline_cache_dir";
+        let folder = r"D:\My #1 games\cache";
+        for comment in [r#"; keep "fast""#, r#"# use "SSD" ; spare"#] {
+            let mut file = File::parse(&format!("[layer]\n{key} = default {comment}\n"));
+            for _ in 0..2 {
+                file.set(key, folder, Page::Untested);
+                let saved = file.text();
+                assert_eq!(saved, format!("[layer]\n{key} = \"{folder}\" {comment}\n"));
+                assert_eq!(super::super::layer_value_in(&saved, key).as_deref(), Some(folder));
+                file = File::parse(&saved);
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_quoted_value_does_not_consume_its_comment() {
+        for value in [r#""a"junk"#, r#""a"junk """#] {
+            let mut file = File::parse(&format!("upscaler = {value} ; keep \"fast\"\n"));
+            assert_entries(&file, &[("upscaler", value)]);
+            file.set("upscaler", "fsr", Page::Picture);
+            let saved = file.text();
+            assert_eq!(saved, "upscaler = fsr ; keep \"fast\"\n");
+            assert_entries(&File::parse(&saved), &[("upscaler", "fsr")]);
+        }
+    }
+
+    #[test]
     fn a_folder_saved_from_the_menu_reads_back_whole() {
-        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b", "\"foo", "\"a\" ; b\"", " x\" "] {
+        for (folder, encoded) in [
+            (r"D:\My #1 games\cache", r#""D:\My #1 games\cache""#),
+            (r"D:\My ; archive\cache", r#""D:\My ; archive\cache""#),
+            (r"D:\C# games", r#""D:\C# games""#),
+            (r"E:\a;b", r#""E:\a;b""#),
+            ("\"foo", r#""""foo""#),
+            ("\"a\" ; b\"", r#""""a"" ; b""""#),
+            (" x\" ", r#"" x"" ""#),
+        ] {
             let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
             file.set("pipeline_cache_dir", folder, Page::Untested);
-            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
-            let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-            assert_eq!(entries, [("pipeline_cache_dir", folder)], "{folder}");
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = {encoded} ; moved\n"));
+            assert_entries(&file, &[("pipeline_cache_dir", folder)]);
             // Saved again, the comment is still found after the quotes.
             file.set("pipeline_cache_dir", folder, Page::Untested);
-            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = {encoded} ; moved\n"));
         }
         // A value that needs no quotes is written plain, as before.
         let mut file = File::parse("[untested]\npipeline_cache_dir = \"D:\\x #1\"\n");
@@ -374,7 +426,6 @@ mod tests {
             file.text(),
             "[picture]\nupscaler = dlss ; best on my card\nreflex = off # boost stutters\nsharpening = 0.2\n"
         );
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
+        assert_entries(&file, &[("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
     }
 }

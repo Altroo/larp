@@ -478,7 +478,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
     let mut value = None;
     for e in file.entries() {
         if e.key == key {
-            value = Some(e.value.to_owned());
+            value = Some(e.value.into_owned());
         }
     }
     value
@@ -665,7 +665,7 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        match parse(o.def, e.value) {
+        match parse(o.def, &e.value) {
             Some(pick) => o.wanted = pick,
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
