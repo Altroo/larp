@@ -146,7 +146,7 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    playtime: Option<(u64, u64)>,
+    playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -1228,9 +1228,10 @@ fn show_controls(s: &State) {
 }
 
 pub(super) fn playtime_line(s: &State) -> Option<String> {
-    let (session, total) = s.menu.playtime?;
+    let minutes = s.menu.playtime?;
     let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
-    Some(larp_core::i18n::format("menu.playtime", &[&time(session), &time(total)]))
+    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
+    Some(larp_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
 }
 
 fn show_rows(mut rows: Vec<Row>, s: &State) {
