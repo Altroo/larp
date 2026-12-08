@@ -366,11 +366,12 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+/// Resume on a periodic sample with 2 GiB of margin above the pause threshold.
+const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -396,19 +397,45 @@ fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
+    if let Some(commit) = SystemCommit::sample() {
+        apply_drawn_commit_sample(&DRAWN_COMMIT_LOW, false, &commit);
+    }
+}
+
+/// The guard state to use for a periodic sample. Quad and world-load retention
+/// can pause the shared guard even when historical retention is disabled.
+fn periodic_drawn_commit_state(guard: &AtomicBool, keep_drawn: bool) -> Option<bool> {
+    let paused = guard.load(Ordering::Relaxed);
+    (paused || keep_drawn).then_some(paused)
+}
+
+/// Workers sample only while retaining. Only a periodic sample started while
+/// paused may resume retention, so an older healthy sample cannot undo a pause.
+fn apply_drawn_commit_sample(guard: &AtomicBool, was_paused: bool, commit: &SystemCommit) {
+    let headroom = commit.headroom();
+    let paused = if was_paused {
+        headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+    } else {
+        drawn_commit_headroom_low(headroom)
+    };
+    if paused == was_paused
+        || guard.compare_exchange(was_paused, paused, Ordering::Relaxed, Ordering::Relaxed).is_err()
     {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
-        }
+        return;
+    }
+    if paused {
+        tracing::warn!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = headroom >> 20,
+            floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+            "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+        );
+    } else {
+        tracing::info!(
+            headroom_mib = headroom >> 20,
+            "pipelines: Windows commit headroom recovered to at least 6 GiB; resuming pipeline retention"
+        );
     }
 }
 
@@ -1522,11 +1549,10 @@ fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
+            if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
+                let drawn_state = periodic_drawn_commit_state(&DRAWN_COMMIT_LOW, keep_drawn_pipelines_enabled());
+                if (drawn_state.is_some() || keep_graphics_pipelines()) && let Some(commit) = SystemCommit::sample() {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -1534,8 +1560,8 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
+                    if let Some(was_paused) = drawn_state {
+                        apply_drawn_commit_sample(&DRAWN_COMMIT_LOW, was_paused, &commit);
                     }
                 }
             }
@@ -2388,6 +2414,40 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn drawn_retention_resumes_only_after_commit_headroom_recovers() {
+        let guard = AtomicBool::new(false);
+        let used = 32_u64 << 30;
+        for (headroom, expected_pause) in [
+            (4 << 30, false),
+            ((4 << 30) - 1, true),
+            (4 << 30, true),
+            ((6 << 30) - 1, true),
+            (6 << 30, false),
+            (5 << 30, false),
+            (2 << 30, true),
+        ] {
+            let was_paused = guard.load(Ordering::Relaxed);
+            apply_drawn_commit_sample(&guard, was_paused, &SystemCommit { used, limit: used + headroom });
+            assert_eq!(guard.load(Ordering::Relaxed), expected_pause, "headroom {headroom}");
+        }
+
+        // A worker or periodic check that sampled while active cannot clear
+        // a pause raised by a concurrent low-headroom check.
+        apply_drawn_commit_sample(&guard, false, &SystemCommit { used, limit: used + (8 << 30) });
+        assert!(guard.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn quad_or_world_retention_can_recover_when_historical_retention_is_off() {
+        let guard = AtomicBool::new(true);
+        let was_paused = periodic_drawn_commit_state(&guard, false).expect("a paused guard needs a sample");
+        apply_drawn_commit_sample(&guard, was_paused, &SystemCommit { used: 0, limit: 6 << 30 });
+        assert!(!guard.load(Ordering::Relaxed));
+        assert_eq!(periodic_drawn_commit_state(&guard, false), None);
+        assert_eq!(periodic_drawn_commit_state(&guard, true), Some(false));
     }
 
     #[test]
