@@ -182,4 +182,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn win32_display_request_follows_window_lifecycle() {
+        use super::{apply, clear_for_thread};
+        use windows::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState,
+        };
+
+        // Execution state belongs to the calling thread. Use a fresh thread so a
+        // failed assertion cannot affect the test runner or its other tests.
+        std::thread::spawn(|| {
+            let check_request = |expected: bool| {
+                // SAFETY: both calls affect only this thread. The first returns
+                // its previous state, and the second restores it after the probe.
+                let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                assert_ne!(previous.0, 0, "could not read thread execution state");
+                assert_ne!(unsafe { SetThreadExecutionState(previous) }.0, 0);
+                assert_eq!(previous.0 & ES_DISPLAY_REQUIRED.0 != 0, expected);
+            };
+            let message = |msg, wparam, foreground, minimized, visible, expected| {
+                if let Some(want) = display_state(msg, wparam, true, foreground, minimized, visible) {
+                    apply(want);
+                }
+                check_request(expected);
+            };
+
+            check_request(false);
+            message(WM_APP_DISPLAY_AWAKE, 0, true, false, true, true);
+            message(WM_ACTIVATE, WA_INACTIVE as usize, false, false, true, false);
+            message(WM_ACTIVATE, WA_ACTIVE as usize, true, false, true, true);
+            message(WM_SIZE, SIZE_MINIMIZED as usize, true, true, true, false);
+            message(WM_SIZE, 0, true, false, true, true);
+            message(WM_SHOWWINDOW, 0, true, false, false, false);
+            message(WM_SHOWWINDOW, 1, true, false, true, true);
+            message(WM_DESTROY, 0, false, false, false, false);
+            message(WM_NCDESTROY, 0, false, false, false, false);
+            message(WM_APP_DISPLAY_AWAKE, 0, true, false, true, true);
+            clear_for_thread();
+            check_request(false);
+        })
+        .join()
+        .unwrap();
+    }
 }
