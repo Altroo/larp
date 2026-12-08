@@ -90,6 +90,15 @@ fn check(a:Title){
     assert_eq!(*x.trace.unwrap().borrow(),*y.trace.unwrap().borrow());
 }
 fn main(){
+    use std::io::Write;
+    let mut file=std::fs::File::create("fsr-barriers.txt").unwrap();
+    for resolved in [127,125] {
+        let list=List{trace:Some(RefCell::new(Vec::new()))};
+        after::run(&list,title(127,127,resolved,0));
+        for (k,r,b,a) in list.trace.unwrap().into_inner(){
+            if k==1 {writeln!(file,"{} {} {}",(r&7)-1,b,a).unwrap();}
+        }
+    }
     for mask in 0u8..128 {for other in 0u8..128 {
         check(title(127,127,mask,other));check(title(mask,other,127,other));check(title(other,mask,other,!mask));
     }}

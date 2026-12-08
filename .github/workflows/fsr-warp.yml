@@ -1,0 +1,30 @@
+name: FSR barrier validation
+on:
+  push:
+    branches: [ci/3741-fsr-warp]
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Generate barrier trace from the reviewed FSR dispatch
+        run: python fsr-replay.py 9b3d8db98e5dfaf9c646808f9e05158765c2f9dc 14bcf808d3e81e4eb0da2dfe0dd5f7355bad2424
+      - name: Get Microsoft's project-pinned Agility SDK
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Direct3D.D3D12 -Version 1.620.2 -Source https://api.nuget.org/v3/index.json -OutputDirectory sdk -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -Type Directory D3D12
+          Copy-Item sdk/Microsoft.Direct3D.D3D12.1.620.2/build/native/bin/x64/D3D12Core.dll D3D12/
+          Copy-Item sdk/Microsoft.Direct3D.D3D12.1.620.2/build/native/bin/x64/d3d12SDKLayers.dll D3D12/
+      - name: Validate enhanced barriers on WARP with the D3D12 debug layer
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%v\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /EHsc /std:c++17 /I sdk\Microsoft.Direct3D.D3D12.1.620.2\build\native\include fsr-warp.cpp d3d12.lib dxgi.lib /Fe:fsr-warp.exe
+          if errorlevel 1 exit /b 1
+          fsr-warp.exe
