@@ -38,6 +38,7 @@ class LauncherFrameRateTests(unittest.TestCase):
             ("default", "frame_rate = default", "<unset>"),
             ("15 FPS", "frame_rate = 15", "15"),
             ("20 FPS", "frame_rate = 20", "20"),
+            ("25 FPS", "frame_rate = 25", "25"),
             ("30 FPS", "frame_rate = 30", "30"),
             ("40 FPS", "frame_rate = 40", "40"),
             ("stock 60 FPS", stock_options, "60"),
