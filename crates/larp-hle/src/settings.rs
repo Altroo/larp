@@ -1226,6 +1226,16 @@ mod tests {
     };
 
     #[test]
+    fn low_frame_caps_parse_to_the_requested_rates() {
+        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        for fps in [15, 20, 30, 40, 60] {
+            let pick = parse(cap, &fps.to_string()).flatten();
+            assert_eq!(pick.map(|i| cap.choices[i].value), Some(f64::from(fps)), "{fps} FPS");
+        }
+        assert_eq!(parse(cap, "default"), Some(None));
+    }
+
+    #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
         let res = SETTINGS
             .iter()
