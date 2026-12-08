@@ -357,6 +357,17 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     for i in [1, 3] {
         assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
     }
+
+    let staged = root.join("other-volume");
+    std::fs::create_dir(&staged).unwrap();
+    // Across volumes all three kept blobs need copies. Only the destination is short.
+    let error = stage_kept(&staged, &blobs, manifest_len,
+        |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+        |dir| if dir == staged { needed } else { u64::MAX },
+    ).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
+    assert_eq!(std::fs::read(&old).unwrap(), b"keep");
     std::fs::remove_dir_all(root).unwrap();
 }
 
