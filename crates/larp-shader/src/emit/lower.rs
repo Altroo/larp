@@ -16318,8 +16318,22 @@ mod cube_least_level_tests {
             user_data,
             slot,
         };
-        // Keep both least levels in both programs. Only the source of v12 changes.
-        let select_level = 0x7E18_0300 | level_source; // v_mov_b32 v12, v13/v14
+        let a16 = sample[1] & (1 << 30) != 0;
+        // Initialize both possible sources in both programs. Selecting v13 or v14 is
+        // the only guest instruction difference, so dead literals cannot change the DXIL.
+        let (coords, level_reg, low, high) = if a16 {
+            // v9 = (1.5, 1.5), v10.low = face 2, v10.high = least level 1 or 4.
+            ([0x3E00_3E00, 0, 0], 10, 0x3C00_4000, 0x4400_4000)
+        } else {
+            // v9..v11 = (1.5, 1.5, face 2), v12 = least level 1 or 4.
+            (
+                [1.5f32, 1.5, 2.0].map(f32::to_bits),
+                12,
+                1.0f32.to_bits(),
+                4.0f32.to_bits(),
+            )
+        };
+        let select_level = 0x7E00_0300 | (level_reg << 17) | level_source; // v_mov_b32 vN, v13/v14
         let words = [
             0xBE84_0300u32, // s_mov_b32 s4, s0
             0xBE85_0380,    // s_mov_b32 s5, 0
@@ -16336,15 +16350,15 @@ mod cube_least_level_tests {
             0x7E0E_0280, // v_mov_b32 v7, 0
             0x7E10_0280, // v_mov_b32 v8, 0
             0x7E12_02FF,
-            1.5f32.to_bits(), // v9: coordinates
+            coords[0], // v9: coordinates
             0x7E14_02FF,
-            1.5f32.to_bits(), // v10: second coordinate
+            coords[1], // v10: second coordinate or packed face
             0x7E16_02FF,
-            2.0f32.to_bits(), // v11: face
+            coords[2], // v11: face
             0x7E1A_02FF,
-            1.0f32.to_bits(), // v13: low least level
+            low, // v13: low least level
             0x7E1C_02FF,
-            4.0f32.to_bits(), // v14: high least level
+            high, // v14: high least level
             select_level,
             sample[0],
             sample[1],
@@ -16398,11 +16412,11 @@ mod cube_least_level_tests {
     const SAMPLE_D: u32 = 0xF088_0118;
     const SAMPLE_D_CL: u32 = 0xF08C_0118;
     const A32: u32 = 0x0082_0405;
+    const A16: u32 = 0x4082_0405;
 
-    #[test]
-    fn a_cube_sample_with_gradients_applies_its_least_level() {
+    fn check_least_level(address: u32) {
         for wave64 in [false, true] {
-            let sample = |opcode, source| sample_dxil([opcode, A32], source, wave64);
+            let sample = |opcode, source| sample_dxil([opcode, address], source, wave64);
             assert!(
                 sample(SAMPLE_D, 13) == sample(SAMPLE_D, 14),
                 "plain sample, wave64={wave64}"
@@ -16415,6 +16429,16 @@ mod cube_least_level_tests {
     }
 
     #[test]
+    fn a_cube_sample_with_gradients_applies_its_least_level() {
+        check_least_level(A32);
+    }
+
+    #[test]
+    fn a16_cube_sample_uses_the_high_half_after_the_gradients() {
+        check_least_level(A16);
+    }
+
+    #[test]
     #[ignore = "requires dxc on PATH to disassemble emitted DXIL"]
     fn cube_sample_level_uses_the_maximum_of_log_lod_and_the_selected_clamp() {
         fn result_of<'a>(dump: &'a str, call: &str) -> Option<&'a str> {
@@ -16424,27 +16448,38 @@ mod cube_least_level_tests {
         }
 
         for wave64 in [false, true] {
-            for (source, clamp) in [(13, "1.000000e+00"), (14, "4.000000e+00")] {
-                for opcode in [SAMPLE_D, SAMPLE_D_CL] {
-                    let bytes = sample_dxil([opcode, A32], source, wave64);
-                    let dump = super::test_dxc::disassemble(&bytes);
-                    let log = result_of(&dump, "@dx.op.unary.f32(i32 23,").expect("log2 LOD");
-                    let lod = if opcode == SAMPLE_D_CL {
-                        let fmax =
-                            |x, y| format!("@dx.op.binary.f32(i32 35, float {x}, float {y})");
-                        result_of(&dump, &fmax(log, clamp))
-                            .or_else(|| result_of(&dump, &fmax(clamp, log)))
-                            .expect("FMax of the log2 LOD and selected least level")
-                    } else {
-                        log
-                    };
-                    assert!(
-                        dump.lines().any(|line| {
-                            line.contains("@dx.op.sampleLevel.f32(i32 62,")
-                                && line.contains(&format!(", float {lod})"))
-                        }),
-                        "expected SampleLevel to consume {lod}"
-                    );
+            for address in [A32, A16] {
+                for (source, literal, half) in
+                    [(13, "1.000000e+00", 0x3C00), (14, "4.000000e+00", 0x4400)]
+                {
+                    for opcode in [SAMPLE_D, SAMPLE_D_CL] {
+                        let bytes = sample_dxil([opcode, address], source, wave64);
+                        let dump = super::test_dxc::disassemble(&bytes);
+                        let log = result_of(&dump, "@dx.op.unary.f32(i32 23,").expect("log2 LOD");
+                        let lod = if opcode == SAMPLE_D_CL {
+                            // A16 can widen the selected half at runtime or fold it to a literal.
+                            let widen = format!("@dx.op.legacyF16ToF32(i32 131, i32 {half})");
+                            let clamp = if address == A16 {
+                                result_of(&dump, &widen).unwrap_or(literal)
+                            } else {
+                                literal
+                            };
+                            let fmax =
+                                |x, y| format!("@dx.op.binary.f32(i32 35, float {x}, float {y})");
+                            result_of(&dump, &fmax(log, clamp))
+                                .or_else(|| result_of(&dump, &fmax(clamp, log)))
+                                .expect("FMax of the log2 LOD and selected least level")
+                        } else {
+                            log
+                        };
+                        assert!(
+                            dump.lines().any(|line| {
+                                line.contains("@dx.op.sampleLevel.f32(i32 62,")
+                                    && line.contains(&format!(", float {lod})"))
+                            }),
+                            "expected SampleLevel to consume {lod}"
+                        );
+                    }
                 }
             }
         }
