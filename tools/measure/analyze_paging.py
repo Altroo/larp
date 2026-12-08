@@ -31,6 +31,20 @@ _COUNTER_SUFFIXES = {
     "pagefile_usage_pct": BS + "paging file(_total)" + BS + "% usage",
 }
 
+_CIM_COUNTER_NAMES = {
+    "availablembytes": "available_mib",
+    "committedbytes": "committed_bytes",
+    "commitlimit": "commit_limit_bytes",
+    "pagesinputpersec": "pages_input_per_sec",
+    "pagereadspersec": "page_reads_per_sec",
+    "pagesoutputpersec": "pages_output_per_sec",
+    "pagewritespersec": "page_writes_per_sec",
+    "pagefileusagepct": "pagefile_usage_pct",
+    "processprivatebytes": "process_private_bytes",
+    "processworkingsetprivate": "process_working_set_private_bytes",
+    "processpagefaultspersec": "process_page_faults_per_sec",
+}
+
 _LABELS = {
     "available_mib": "Available physical RAM",
     "committed_bytes": "System committed bytes",
@@ -42,6 +56,9 @@ _LABELS = {
     "pages_output_per_sec": "Pages output / sec",
     "page_writes_per_sec": "Page writes / sec",
     "pagefile_usage_pct": "Pagefile space used",
+    "process_private_bytes": "Process Private Bytes (commit)",
+    "process_working_set_private_bytes": "Process private working set",
+    "process_page_faults_per_sec": "Process page faults / sec (soft + hard)",
 }
 
 _METRIC_ORDER = tuple(_LABELS)
@@ -74,6 +91,9 @@ class OnlineStats:
 
 def _counter_key(header: str) -> str | None:
     normalized = header.strip().strip('"').casefold()
+    cim_name = normalized.replace("_", "").replace(" ", "")
+    if cim_name in _CIM_COUNTER_NAMES:
+        return _CIM_COUNTER_NAMES[cim_name]
     for key, suffix in _COUNTER_SUFFIXES.items():
         if normalized.endswith(suffix):
             return key
@@ -181,7 +201,9 @@ def _parse_stream(stream: TextIO) -> dict:
             "Paging File(_Total) percent usage is pagefile space occupancy, not active disk I/O.",
             "Pages Input/sec and Page Reads/sec count hard-fault page-ins from mapped files or the pagefile; they do not identify the source.",
             "Pages Output/sec and Page Writes/sec are system page-write counters, not proof that the pagefile was written.",
-            "Correlate these counters with per-process Private Bytes/Working Set and disk activity before attributing paging to the game.",
+            "CIM Process Private Bytes is commit, not resident RAM; Process Working Set Private is resident private memory.",
+            "Process PageFaultsPersec includes soft and hard faults; it is not a disk-I/O counter.",
+            "Correlate system page-in rates with process memory and disk activity before attributing paging to the game.",
         ],
     }
 

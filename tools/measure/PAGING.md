@@ -21,4 +21,39 @@ Interpret the counters carefully:
   pagefile was written.
 - Correlate with per-process Private Bytes/Working Set and disk activity before attributing paging
   to LARP. The report is diagnostic and does not infer a root cause.
-- Counter matching currently expects English Windows PerfMon counter names.
+- Counter matching for typeperf exports expects English Windows PerfMon counter names.
+
+## Localized Windows: capture through CIM
+
+Windows performance-counter paths are localized. On non-English installations, use the locale-independent
+CIM property names instead. Set the process name if the executable differs from larp:
+
+    Get-Process -Name larp | Select-Object Id,Path | Format-Table -AutoSize
+    $ProcessId = 12345 # replace with the PID of the game process
+    $csv = Join-Path $env:TEMP 'larp-memory.csv'
+    Remove-Item $csv -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 900; $i++) {
+        $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+        $pf = Get-CimInstance Win32_PerfFormattedData_PerfOS_PagingFile | Where-Object Name -eq '_Total' | Select-Object -First 1
+        $p = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object IDProcess -eq $ProcessId | Select-Object -First 1
+        [pscustomobject]@{
+            Timestamp = (Get-Date).ToString('o')
+            AvailableMBytes = $m.AvailableMBytes
+            CommittedBytes = $m.CommittedBytes
+            CommitLimit = $m.CommitLimit
+            PagesInputPersec = $m.PagesInputPersec
+            PageReadsPersec = $m.PageReadsPersec
+            PagesOutputPersec = $m.PagesOutputPersec
+            PageWritesPersec = $m.PageWritesPersec
+            PagefileUsagePct = $pf.PercentUsage
+            ProcessPrivateBytes = $p.PrivateBytes
+            ProcessWorkingSetPrivate = $p.WorkingSetPrivate
+            ProcessPageFaultsPersec = $p.PageFaultsPersec
+        } | Export-Csv -Path $csv -Append -NoTypeInformation -Encoding UTF8
+        Start-Sleep -Seconds 1
+    }
+    python tools/measure/analyze_paging.py $csv
+
+The CIM sample reports Private Bytes as commit and Working Set Private as resident private memory.
+Process PageFaultsPersec includes soft and hard faults; use system PagesInputPersec/PageReadsPersec
+for hard-fault I/O context. The process counters are optional and do not identify which file faulted.

@@ -97,6 +97,29 @@ class AnalyzePagingTests(unittest.TestCase):
         self.assertEqual(analyze_paging._number("1024,5"), 1024.5)
         self.assertEqual(analyze_paging._number("1,234"), 1234.0)
 
+    def test_cim_property_headers_include_process_memory(self):
+        headers = [
+            "Timestamp", "AvailableMBytes", "CommittedBytes", "CommitLimit",
+            "PagesInputPersec", "PageReadsPersec", "PagesOutputPersec",
+            "PageWritesPersec", "PagefileUsagePct", "ProcessPrivateBytes",
+            "ProcessWorkingSetPrivate", "ProcessPageFaultsPersec",
+        ]
+        row = [
+            "10:00:00", "14336", str(60 * 1024**3), str(64 * 1024**3),
+            "27", "11", "0", "0", "0", str(24 * 1024**3),
+            str(5 * 1024**3), "2450",
+        ]
+        path = self.write(",".join(headers) + "\n" + ",".join(row) + "\n")
+
+        report = analyze_paging.analyze_file(path)
+
+        self.assertEqual(report["metrics"]["available_mib"]["last"], 14336.0)
+        self.assertEqual(report["metrics"]["pagefile_usage_pct"]["last"], 0.0)
+        self.assertEqual(report["metrics"]["process_private_bytes"]["last"], 24 * 1024**3)
+        self.assertEqual(report["metrics"]["process_working_set_private_bytes"]["last"], 5 * 1024**3)
+        self.assertEqual(report["metrics"]["process_page_faults_per_sec"]["last"], 2450.0)
+        self.assertIn("not resident RAM", report["notes"][3])
+
     def test_unknown_headers_are_rejected(self):
         path = self.write(
             '"Timestamp","' + self.header("Processor(_Total)" + BS + "% Processor Time") + '"\n'
