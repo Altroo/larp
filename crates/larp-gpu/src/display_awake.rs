@@ -185,11 +185,20 @@ mod tests {
 
     #[test]
     fn win32_display_request_follows_window_lifecycle() {
-        use super::{apply, clear_for_thread};
+        use super::{apply, clear_for_thread, on_window_message};
         use windows::Win32::System::Power::{
-            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState,
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
         };
 
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetDesktopWindow, HWND_MESSAGE, WINDOW_EX_STYLE,
+            WINDOW_STYLE,
+        };
+        use windows::core::w;
+
+        if crate::host::on_wine() {
+            return;
+        }
         // Execution state belongs to the calling thread. Use a fresh thread so a
         // failed assertion cannot affect the test runner or its other tests.
         std::thread::spawn(|| {
@@ -199,7 +208,8 @@ mod tests {
                 let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
                 assert_ne!(previous.0, 0, "could not read thread execution state");
                 assert_ne!(unsafe { SetThreadExecutionState(previous) }.0, 0);
-                assert_eq!(previous.0 & ES_DISPLAY_REQUIRED.0 != 0, expected);
+                let expected_flags = if expected { ES_DISPLAY_REQUIRED.0 } else { 0 };
+                assert_eq!(previous.0 & (ES_DISPLAY_REQUIRED.0 | ES_SYSTEM_REQUIRED.0), expected_flags);
             };
             let message = |msg, wparam, foreground, minimized, visible, expected| {
                 if let Some(want) = display_state(msg, wparam, true, foreground, minimized, visible) {
@@ -216,7 +226,19 @@ mod tests {
             message(WM_SIZE, 0, true, false, true, true);
             message(WM_SHOWWINDOW, 0, true, false, false, false);
             message(WM_SHOWWINDOW, 1, true, false, true, true);
-            message(WM_DESTROY, 0, false, false, false, false);
+            // Use an owned message-only window to exercise routing without moving
+            // focus. Calling the Rust handler does not send WM_DESTROY to Windows.
+            let hwnd = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""),
+                    WINDOW_STYLE::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+            }.unwrap();
+            let other = unsafe { GetDesktopWindow() };
+            assert!(!other.0.is_null() && other != hwnd);
+            on_window_message(other.0, WM_DESTROY, 0, hwnd.0 as usize);
+            check_request(true);
+            on_window_message(hwnd.0, WM_DESTROY, 0, hwnd.0 as usize);
+            check_request(false);
+            unsafe { DestroyWindow(hwnd) }.unwrap();
             message(WM_NCDESTROY, 0, false, false, false, false);
             message(WM_APP_DISPLAY_AWAKE, 0, true, false, true, true);
             clear_for_thread();
