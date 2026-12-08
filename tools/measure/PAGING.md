@@ -10,7 +10,8 @@ Analyze the capture:
     python tools/measure/analyze_paging.py memory.csv --json --output memory-report.json
 
 The analyzer streams the CSV and keeps only online min/average/max/last statistics. It accepts UTF-8
-and UTF-16 PerfMon exports and the one-line typeperf PDH banner.
+and UTF-16 PerfMon exports and the one-line typeperf PDH banner. If a value has a comma but no period,
+the comma is interpreted as the locale decimal separator; thousands-group separators are not supported.
 
 Interpret the counters carefully:
 
@@ -55,5 +56,7 @@ CIM property names instead. Set the process name if the executable differs from 
     python tools/measure/analyze_paging.py $csv
 
 The CIM sample reports Private Bytes as commit and Working Set Private as resident private memory.
-Process PageFaultsPersec includes soft and hard faults; use system PagesInputPersec/PageReadsPersec
-for hard-fault I/O context. The process counters are optional and do not identify which file faulted.
+Generic process counters do not split private read/write from private write-combined GPU allocations;
+use LARP's F9 memory breakdown for that detail. Process PageFaultsPersec includes soft and hard
+faults; use system PagesInputPersec/PageReadsPersec for hard-fault I/O context. The process counters
+are optional and do not identify which file faulted.

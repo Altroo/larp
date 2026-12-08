@@ -93,9 +93,11 @@ class AnalyzePagingTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["available_mib"]["last"], 1024.5)
         self.assertEqual(report["metrics"]["commit_ratio_pct"]["last"], 50.0)
 
-    def test_number_handles_decimal_and_thousands_commas(self):
+    def test_number_treats_comma_as_decimal_separator(self):
         self.assertEqual(analyze_paging._number("1024,5"), 1024.5)
-        self.assertEqual(analyze_paging._number("1,234"), 1234.0)
+        self.assertEqual(analyze_paging._number("123,456"), 123.456)
+        self.assertEqual(analyze_paging._number("1,234"), 1.234)
+        self.assertIsNone(analyze_paging._number("1,234,567"))
 
     def test_cim_property_headers_include_process_memory(self):
         headers = [

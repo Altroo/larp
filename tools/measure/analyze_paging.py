@@ -106,14 +106,10 @@ def _number(value: str) -> float | None:
         return None
     if " " in value or chr(160) in value:
         value = value.replace(chr(160), "").replace(" ", "")
-    # Decimal commas have one or two trailing digits; three digits are treated
-    # as a thousands group so values such as 1,234 are not misread as 1.234.
+    # PerfMon/CIM exports do not use thousands grouping. If no period is
+    # present, interpret a comma as the locale decimal separator.
     if "," in value and "." not in value:
-        whole, separator, fraction = value.rpartition(",")
-        if separator and fraction.isdigit() and len(fraction) in (1, 2):
-            value = whole + "." + fraction
-        else:
-            value = value.replace(",", "")
+        value = value.replace(",", ".")
     try:
         result = float(value)
     except ValueError:
@@ -202,6 +198,7 @@ def _parse_stream(stream: TextIO) -> dict:
             "Pages Input/sec and Page Reads/sec count hard-fault page-ins from mapped files or the pagefile; they do not identify the source.",
             "Pages Output/sec and Page Writes/sec are system page-write counters, not proof that the pagefile was written.",
             "CIM Process Private Bytes is commit, not resident RAM; Process Working Set Private is resident private memory.",
+            "Generic process counters do not split private read/write from private write-combined GPU allocations.",
             "Process PageFaultsPersec includes soft and hard faults; it is not a disk-I/O counter.",
             "Correlate system page-in rates with process memory and disk activity before attributing paging to the game.",
         ],
