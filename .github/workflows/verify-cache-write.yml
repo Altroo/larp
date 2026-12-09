@@ -1,0 +1,16 @@
+name: Cache write recovery on Windows
+on:
+  push:
+    branches: [ci/3049-cache-write-recovery]
+permissions:
+  contents: read
+jobs:
+  pipeline-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5d8113dbda4464e9d4e22fcf687ff324ec3d3e20
+          persist-credentials: false
+      - name: Test pipeline cache
+        run: cargo test --locked -p larp-pipeline --lib
