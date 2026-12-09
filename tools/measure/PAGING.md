@@ -10,7 +10,8 @@ Analyze the capture:
     python tools/measure/analyze_paging.py memory.csv --json --output memory-report.json
 
 The analyzer streams the CSV and keeps only online min/average/max/last statistics. It accepts UTF-8
-and UTF-16 PerfMon exports and the one-line typeperf PDH banner. If a value has a comma but no period,
+and UTF-16 PerfMon exports and the one-line typeperf PDH banner. The reported time range covers
+timestamped rows with at least one numeric value for a supported counter. If a value has a comma but no period,
 the comma is interpreted as the locale decimal separator; thousands-group separators are not supported.
 
 Interpret the counters carefully:

@@ -151,11 +151,6 @@ def _parse_stream(stream: TextIO) -> dict:
     for row in reader:
         if len(row) < len(headers):
             continue
-        timestamp = row[0] if row else ""
-        if timestamp:
-            first_timestamp = first_timestamp or timestamp
-            last_timestamp = timestamp
-
         has_value = False
         committed: float | None = None
         limit: float | None = None
@@ -173,6 +168,9 @@ def _parse_stream(stream: TextIO) -> dict:
         if not has_value:
             continue
         samples += 1
+        if timestamp := row[0]:
+            first_timestamp = first_timestamp or timestamp
+            last_timestamp = timestamp
 
         if committed is not None and limit is not None and limit > 0:
             stats["commit_headroom_bytes"].add(max(0.0, limit - committed))

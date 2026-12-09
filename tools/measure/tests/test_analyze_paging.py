@@ -145,6 +145,23 @@ class AnalyzePagingTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["available_mib"]["last"], 4096.0)
         self.assertIn("commit_limit_bytes", report["missing_counters"])
 
+    def test_time_range_uses_rows_with_at_least_one_numeric_counter(self):
+        path = self.write(
+            "Timestamp,ProcessPrivateBytes,AvailableMBytes,Other\n"
+            "10:00:00,,,1\n"
+            "10:00:01,2048,,1\n"
+            "10:00:02,,0,1\n"
+            "10:00:03,N/A,-,1\n"
+        )
+
+        report = analyze_paging.analyze_file(path)
+
+        self.assertEqual(report["samples"], 2)
+        self.assertEqual(report["first_timestamp"], "10:00:01")
+        self.assertEqual(report["last_timestamp"], "10:00:02")
+        self.assertEqual(report["metrics"]["process_private_bytes"]["samples"], 1)
+        self.assertEqual(report["metrics"]["available_mib"]["last"], 0)
+
     def test_json_cli_and_text_report(self):
         path = self.write(
             '"Timestamp","' + self.header("Memory" + BS + "Available MBytes") + '"\n'
