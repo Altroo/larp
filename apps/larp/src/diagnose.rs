@@ -1078,6 +1078,11 @@ fn dxr_signal(low: &str) -> bool {
 /// fault" plus the shader-heap note), an explicit heap-budget diagnostic, or
 /// an allocation failure.
 fn heap_capacity_signal(low: &str) -> bool {
+    // probe_view_limit tries an optional larger descriptor heap and falls back
+    // to the portable size. Its rejected probe does not diagnose a later crash.
+    if low.starts_with("host shader-visible descriptor heap allocation failed") {
+        return false;
+    }
     let dred_outside = low.contains("no list was in flight and no page fault");
     let explicit_heap = low.contains("check the shader heap")
         || low.contains("shader heap filled")
@@ -2427,6 +2432,19 @@ mod tests {
                 .any(|step| step.contains("LARP_D3D12_DRED=1"))
         );
         assert!(advice.cause.contains("generic"));
+    }
+
+    #[test]
+    fn descriptor_size_rejection_is_not_evidence_of_heap_pressure() {
+        let probe = "host shader-visible descriptor heap allocation failed views=2097152 hresult=0x80070057";
+        for (later, expected) in [
+            ("", "device-removed"),
+            ("GPU resource allocation failed: out of memory", "device-removed-heap"),
+        ] {
+            let log = format!("{probe}\nhost view heaps: hold 1000000 views\n{later}");
+            let report = analyze(&loaded(&[("logs/play.log", &play(-2005270523, &log))]));
+            assert_eq!(cause_ids(&report), [expected], "{later}");
+        }
     }
 
     #[test]
