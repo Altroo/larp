@@ -1,0 +1,76 @@
+name: Verify Windows paging sample time range
+
+on:
+  push:
+    branches: [ci/4049-paging-sample-range]
+
+permissions:
+  contents: read
+
+jobs:
+  paging:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6ae1797d537adc96b5659b7016aef5130cf7b673
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Run the measurement tests
+        run: python -m unittest discover -s tools/measure/tests -v
+      - name: Check a native typeperf CSV
+        shell: pwsh
+        run: |
+          $csv = Join-Path $env:RUNNER_TEMP 'native-paging.csv'
+          typeperf '\Memory\Available MBytes' -si 1 -sc 2 -f CSV -o $csv
+          if ($LASTEXITCODE -ne 0) { throw 'typeperf capture failed' }
+          $report = python tools/measure/analyze_paging.py $csv --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $report.samples -ne 2 -or !$report.first_timestamp -or !$report.last_timestamp -or $report.metrics.available_mib.samples -ne 2) { throw 'Incorrect native capture report' }
+          Write-Output "Native typeperf: $($report.samples) samples, $($report.first_timestamp) through $($report.last_timestamp)"
+      - name: Compare baseline and fix on the two process counter series from issue 2821
+        shell: python
+        run: |
+          import csv
+          import hashlib
+          import json
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.request
+
+          sources = [
+              ("36061662/2026-12-08_1322_v1.2.4_memory.csv", "833cfe5d3f68a6de66b1136780ee45691b2cc0073ed45349b46f92e829280ab0", 383),
+              ("36061663/2026-12-08_1429_v1.2.6-rc.1_memory.csv", "e5bcffa86c05906a57c054bee5f7c316ea0380fd0320e68ef6f1347a89e53b4e", 370),
+          ]
+          tool = "tools/measure/analyze_paging.py"
+          with tempfile.TemporaryDirectory() as folder:
+              root = pathlib.Path(folder)
+              before = root / "before.py"
+              before.write_bytes(subprocess.check_output(["git", "show", "58c59193a90a586eb8c1e0587958a3b018f22cb2:" + tool]))
+              for attachment, digest, expected in sources:
+                  with urllib.request.urlopen("https://github.com/user-attachments/files/" + attachment, timeout=30) as response:
+                      raw = response.read()
+                  assert hashlib.sha256(raw).hexdigest() == digest
+                  rows = list(csv.DictReader(raw.decode("utf-8-sig").splitlines()))
+                  accepted = [row for row in rows if row["private_mb"]]
+                  assert len(accepted) == expected and len(rows) == expected + 12
+                  capture = root / "process.csv"
+                  with capture.open("w", newline="", encoding="utf-8") as stream:
+                      writer = csv.writer(stream)
+                      writer.writerow(["Timestamp", "ProcessPrivateBytes"])
+                      for row in rows:
+                          value = row["private_mb"]
+                          writer.writerow([row["time"], int(value) * 1024**2 if value else ""])
+                  def analyze(script):
+                      return json.loads(subprocess.check_output([sys.executable, str(script), str(capture), "--json"]))
+                  old, fixed = analyze(before), analyze(tool)
+                  assert old["samples"] == fixed["samples"] == expected
+                  assert old["metrics"] == fixed["metrics"]
+                  assert old["last_timestamp"] == rows[-1]["time"] != accepted[-1]["time"]
+                  assert fixed["first_timestamp"] == accepted[0]["time"] and fixed["last_timestamp"] == accepted[-1]["time"]
+                  print(f"{attachment}: {expected} valid samples, reported end {old['last_timestamp']} -> {fixed['last_timestamp']}")
