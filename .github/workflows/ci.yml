@@ -74,15 +74,23 @@ jobs:
           echo "No forbidden binaries found in PR diff."
 
   windows-build-test:
-    name: Windows Build & Tests
+    name: Windows Build & Tests (${{ matrix.source.name }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        source:
+          - name: PR head
+            sha: 5a404f6a7a081646168c29ef1e49883dba3ab8aa
+          - name: unmodified linux-test parent
+            sha: 64aa869126c1416f98e1e8e7bfb9b84a46af02ea
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5a404f6a7a081646168c29ef1e49883dba3ab8aa
+          ref: ${{ matrix.source.sha }}
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -116,15 +124,15 @@ jobs:
         run: cargo test --workspace
 
       - name: Verify PR #376 Windows PSO blob scoping test
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo check --workspace --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo build --release -p larp
 
       - name: Upload PR test binary (7-day artifact)
