@@ -580,6 +580,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_cache_write_keeps_the_converted_value_and_can_recover() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let key = CacheKey::new(&KeyHelper, b"write failure");
+        let path = cache.path_for(&key);
+        let shard = path.parent().unwrap();
+        // A file in place of the shard directory makes writes fail on every platform.
+        std::fs::write(shard, b"blocker").unwrap();
+
+        let lookup = || {
+            cache
+                .get_or_insert_with(&key, |bytes| bytes.first().copied(), || Ok((42u8, vec![42])))
+                .unwrap()
+        };
+        assert_eq!(lookup(), (42, false));
+        cache.flush();
+        assert!(!path.is_file());
+        assert_eq!(std::fs::read(shard).unwrap(), b"blocker");
+
+        std::fs::remove_file(shard).unwrap();
+        assert_eq!(lookup(), (42, false));
+        cache.flush();
+        assert_eq!(std::fs::read(&path).unwrap(), [42]);
+        assert_eq!(lookup(), (42, true));
+    }
+
+    #[test]
     fn get_or_insert_with_returns_in_memory_and_flushes_to_disk() {
         let dir = TestDir::new();
         let cache = &dir.0;
