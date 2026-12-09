@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/1870-descriptor-probe]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 5f45d80a0ade30dd7b5156e6768e2354ef10c27e
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -122,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 5f45d80a0ade30dd7b5156e6768e2354ef10c27e
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -169,6 +171,22 @@ jobs:
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --release -p larp
+
+      - name: Replay a rejected descriptor probe through the release CLI
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '5f45d80a0ade30dd7b5156e6768e2354ef10c27e') { throw 'Unexpected revision' }
+          $log = Join-Path $env:RUNNER_TEMP 'play.log'
+          $probe = 'host shader-visible descriptor heap allocation failed views=2097152 hresult=0x80070057'
+          $fallback = 'host view heaps: hold 1000000 views'
+          @($probe, $fallback, 'title exited with -2005270523') | Set-Content -LiteralPath $log
+          $report = & .\target\release\larp.exe diagnose $log --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $report.causes.Count -ne 1 -or $report.causes[0].id -ne 'device-removed') { throw 'Unexpected diagnosis for a recovered descriptor probe' }
+          Write-Host "Probe and a later device removal: $($report.causes[0].id)"
+          Add-Content -LiteralPath $log -Value 'GPU resource allocation failed: out of memory'
+          $report = & .\target\release\larp.exe diagnose $log --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $report.causes.Count -ne 1 -or $report.causes[0].id -ne 'device-removed-heap') { throw 'Missed a separate allocation failure' }
+          Write-Host "With independent allocation evidence: $($report.causes[0].id)"
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
