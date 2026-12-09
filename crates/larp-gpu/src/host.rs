@@ -2011,6 +2011,236 @@ mod retirement_batch_tests {
     }
 
     #[test]
+    #[ignore = "concurrent retirement mutex benchmark; run in release mode with --ignored --nocapture"]
+    fn benchmark_concurrent_retirement_producers_and_drainer() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::{Arc, Barrier};
+
+        const PRODUCERS: usize = 4;
+        const FENCES: usize = 512;
+        const CALLBACKS_PER_FENCE: usize = 8;
+
+        struct CallbackWork(u64);
+        impl Drop for CallbackWork {
+            fn drop(&mut self) {
+                let mut state = self.0;
+                for _ in 0..128 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                std::hint::black_box(state);
+            }
+        }
+
+        #[derive(Default)]
+        struct LockMetrics {
+            producer_wait_ns: AtomicU64,
+            producer_hold_ns: AtomicU64,
+            producer_hold_max_ns: AtomicU64,
+            drainer_wait_ns: AtomicU64,
+            drainer_hold_ns: AtomicU64,
+            drainer_hold_max_ns: AtomicU64,
+        }
+
+        fn record(wait: &AtomicU64, held: &AtomicU64, max: &AtomicU64, w: u64, h: u64) {
+            wait.fetch_add(w, Ordering::Relaxed);
+            held.fetch_add(h, Ordering::Relaxed);
+            max.fetch_max(h, Ordering::Relaxed);
+        }
+
+        fn run_vec_deque(metrics: Arc<LockMetrics>) -> std::time::Duration {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let progress = Arc::new(
+                (0..PRODUCERS)
+                    .map(|_| AtomicUsize::new(0))
+                    .collect::<Vec<_>>(),
+            );
+            let barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for producer in 0..PRODUCERS {
+                    let progress = progress.clone();
+                    let barrier = barrier.clone();
+                    let metrics = metrics.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for fence in 0..FENCES {
+                            for _ in 0..CALLBACKS_PER_FENCE {
+                                let stamp = fence as u64;
+                                let item = (stamp, Retired(Box::new(CallbackWork(stamp))));
+                                let waiting = std::time::Instant::now();
+                                let mut queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                                let waited = waiting.elapsed().as_nanos() as u64;
+                                let holding = std::time::Instant::now();
+                                queue.insert_by(item, |entry| entry.0);
+                                let held = holding.elapsed().as_nanos() as u64;
+                                drop(queue);
+                                record(
+                                    &metrics.producer_wait_ns,
+                                    &metrics.producer_hold_ns,
+                                    &metrics.producer_hold_max_ns,
+                                    waited,
+                                    held,
+                                );
+                            }
+                            progress[producer].store(fence + 1, Ordering::Release);
+                        }
+                    });
+                }
+                let progress = progress.clone();
+                let barrier = barrier.clone();
+                let metrics = metrics.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let mut drained_round = 0usize;
+                    loop {
+                        let completed_round = progress
+                            .iter()
+                            .map(|done| done.load(Ordering::Acquire))
+                            .min()
+                            .unwrap_or(0);
+                        if completed_round > drained_round {
+                            let through = (completed_round * PRODUCERS - 1) as u64;
+                            let waiting = std::time::Instant::now();
+                            let mut queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                            let waited = waiting.elapsed().as_nanos() as u64;
+                            let holding = std::time::Instant::now();
+                            let done = queue.take_through(through, |entry| entry.0);
+                            let held = holding.elapsed().as_nanos() as u64;
+                            drop(queue);
+                            drop(done);
+                            record(
+                                &metrics.drainer_wait_ns,
+                                &metrics.drainer_hold_ns,
+                                &metrics.drainer_hold_max_ns,
+                                waited,
+                                held,
+                            );
+                            drained_round = completed_round;
+                        }
+                        if completed_round == FENCES {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+            });
+            assert_eq!(RETIRED.lock().unwrap().len(), 0);
+            started.elapsed()
+        }
+
+        fn run_retain_baseline(metrics: Arc<LockMetrics>) -> std::time::Duration {
+            let queue = Arc::new(std::sync::Mutex::new(Vec::<(u64, Retired)>::new()));
+            let progress = Arc::new(
+                (0..PRODUCERS)
+                    .map(|_| AtomicUsize::new(0))
+                    .collect::<Vec<_>>(),
+            );
+            let barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for producer in 0..PRODUCERS {
+                    let queue = queue.clone();
+                    let progress = progress.clone();
+                    let barrier = barrier.clone();
+                    let metrics = metrics.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for fence in 0..FENCES {
+                            for _ in 0..CALLBACKS_PER_FENCE {
+                                let stamp = fence as u64;
+                                let item = (stamp, Retired(Box::new(CallbackWork(stamp))));
+                                let waiting = std::time::Instant::now();
+                                let mut entries = queue.lock().unwrap();
+                                let waited = waiting.elapsed().as_nanos() as u64;
+                                let holding = std::time::Instant::now();
+                                entries.push(item);
+                                let held = holding.elapsed().as_nanos() as u64;
+                                drop(entries);
+                                record(
+                                    &metrics.producer_wait_ns,
+                                    &metrics.producer_hold_ns,
+                                    &metrics.producer_hold_max_ns,
+                                    waited,
+                                    held,
+                                );
+                            }
+                            progress[producer].store(fence + 1, Ordering::Release);
+                        }
+                    });
+                }
+                let queue = queue.clone();
+                let progress = progress.clone();
+                let barrier = barrier.clone();
+                let metrics = metrics.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let mut drained_round = 0usize;
+                    loop {
+                        let completed_round = progress
+                            .iter()
+                            .map(|done| done.load(Ordering::Acquire))
+                            .min()
+                            .unwrap_or(0);
+                        if completed_round > drained_round {
+                            let through = (completed_round * PRODUCERS - 1) as u64;
+                            let waiting = std::time::Instant::now();
+                            let mut entries = queue.lock().unwrap();
+                            let waited = waiting.elapsed().as_nanos() as u64;
+                            let holding = std::time::Instant::now();
+                            let old = std::mem::take(&mut *entries);
+                            let (done, pending): (Vec<_>, Vec<_>) =
+                                old.into_iter().partition(|entry| entry.0 <= through);
+                            *entries = pending;
+                            let held = holding.elapsed().as_nanos() as u64;
+                            drop(entries);
+                            drop(done);
+                            record(
+                                &metrics.drainer_wait_ns,
+                                &metrics.drainer_hold_ns,
+                                &metrics.drainer_hold_max_ns,
+                                waited,
+                                held,
+                            );
+                            drained_round = completed_round;
+                        }
+                        if completed_round == FENCES {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+            });
+            assert!(queue.lock().unwrap().is_empty());
+            started.elapsed()
+        }
+
+        let deque_metrics = Arc::new(LockMetrics::default());
+        let deque_wall = run_vec_deque(deque_metrics.clone());
+        let baseline_metrics = Arc::new(LockMetrics::default());
+        let baseline_wall = run_retain_baseline(baseline_metrics.clone());
+
+        for (name, metrics, wall) in [
+            ("RETIRED VecDeque prefix drain", deque_metrics, deque_wall),
+            (
+                "previous Vec retain/partition",
+                baseline_metrics,
+                baseline_wall,
+            ),
+        ] {
+            println!(
+                "{name}: {PRODUCERS} producers x {FENCES} fences x {CALLBACKS_PER_FENCE} callbacks per fence; producer mutex wait total {:.3} ms, hold total {:.3} ms, max hold {:.3} us; drainer mutex wait total {:.3} ms, hold total {:.3} ms, max hold {:.3} us; wall {:.3} ms",
+                metrics.producer_wait_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                metrics.producer_hold_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                metrics.producer_hold_max_ns.load(Ordering::Relaxed) as f64 / 1_000.0,
+                metrics.drainer_wait_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                metrics.drainer_hold_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                metrics.drainer_hold_max_ns.load(Ordering::Relaxed) as f64 / 1_000.0,
+                wall.as_secs_f64() * 1_000.0,
+            );
+        }
+    }
+
+    #[test]
     fn descriptor_log_bytes_match_original_and_expanded_capacities() {
         let entry_bytes = std::mem::size_of::<(u64, u32)>();
         assert_eq!(entry_bytes, 16);
