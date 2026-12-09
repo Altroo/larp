@@ -17,12 +17,16 @@ try {
     # The collector writes UTF-8 paths. Windows PowerShell 5.1 otherwise
     # decodes native stdout with the active OEM code page (mangling Unicode).
     $previousOutputEncoding = [Console]::OutputEncoding
+    $previousErrorAction = $ErrorActionPreference
     try {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        # Windows PowerShell 5.1 wraps redirected native stderr as ErrorRecord.
+        $ErrorActionPreference = 'Continue'
         $zipOutput = @(& $exe zip-logs 2>&1)
         $zipExitCode = $LASTEXITCODE
     }
     finally {
+        $ErrorActionPreference = $previousErrorAction
         [Console]::OutputEncoding = $previousOutputEncoding
     }
     foreach ($line in $zipOutput) {
