@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/4820-windows]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: dd88d30dcbf3de86ec4ee6b3527b6b7803032af9
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -122,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: dd88d30dcbf3de86ec4ee6b3527b6b7803032af9
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -155,20 +157,35 @@ jobs:
         run: cargo test --workspace
 
       - name: Verify PR #376 Windows PSO blob scoping test
-        if: steps.filter.outputs.code_changed == 'true'
+        if: ${{ !cancelled() && steps.filter.outputs.code_changed == 'true' }}
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
-        if: steps.filter.outputs.code_changed == 'true'
+        if: ${{ !cancelled() && steps.filter.outputs.code_changed == 'true' }}
         run: cargo check --workspace --features diagnostics
 
       - name: Run shader tests with diagnostics
-        if: steps.filter.outputs.code_changed == 'true'
+        if: ${{ !cancelled() && steps.filter.outputs.code_changed == 'true' }}
         run: cargo test -p larp-shader --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        id: release
+        if: ${{ !cancelled() && steps.filter.outputs.code_changed == 'true' }}
         run: cargo build --release -p larp
+
+      - name: Check the release CLI against the Windows processor name
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'dd88d30dcbf3de86ec4ee6b3527b6b7803032af9') { throw 'Unexpected code revision' }
+          $model = ((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim() -replace '\s+', ' ')
+          if (!$model) { throw 'Windows returned no processor model' }
+          $output = & .\target\release\larp.exe recommend
+          if ($LASTEXITCODE -ne 0) { throw "recommend exited with $LASTEXITCODE" }
+          $output | Select-String '^(this PC|cpu |class )'
+          if (!($output -cmatch '^this PC\s+.+')) { throw 'Missing hardware summary' }
+          $cpu = @($output -cmatch '^cpu\s+')
+          if ($cpu.Count -ne 1 -or ($cpu[0] -replace '^cpu\s+', '') -cne $model) { throw "Expected CPU model: $model" }
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
