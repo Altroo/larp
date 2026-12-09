@@ -199,7 +199,7 @@ unsafe extern "system" fn hook_spatial_init(
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => recovered,
+            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_recovery(recovered),
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
@@ -314,36 +314,44 @@ mod win_probe {
         pending: u32,
     }
 
-    fn warning_count(
-        last: &mut Option<LastWarning>,
-        probe: &DeviceProbe,
-        now: Instant,
-    ) -> Option<u32> {
-        if let Some(last) = last
-            && last.probe == *probe
-        {
-            last.pending = last.pending.saturating_add(1);
-            if now.duration_since(last.emitted_at) < Duration::from_secs(30) {
-                return None;
+    #[derive(Default)]
+    pub(super) struct FailureWarnings(Mutex<Option<LastWarning>>);
+
+    pub(super) static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(Mutex::new(None));
+
+    impl FailureWarnings {
+        fn count(&self, probe: &DeviceProbe, now: Instant) -> Option<u32> {
+            let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(last) = state.as_mut()
+                && last.probe == *probe
+            {
+                last.pending = last.pending.saturating_add(1);
+                if now.saturating_duration_since(last.emitted_at) < Duration::from_secs(30) {
+                    return None;
+                }
+                last.emitted_at = now;
+                return Some(std::mem::take(&mut last.pending));
             }
-            last.emitted_at = now;
-            return Some(std::mem::take(&mut last.pending));
+            *state = Some(LastWarning {
+                probe: probe.clone(),
+                emitted_at: now,
+                pending: 0,
+            });
+            Some(1)
         }
-        *last = Some(LastWarning {
-            probe: probe.clone(),
-            emitted_at: now,
-            pending: 0,
-        });
-        Some(1)
+
+        pub(super) fn finish_recovery(&self, result: u32) -> u32 {
+            if result & 0xFF != 0 {
+                self.0.lock().unwrap_or_else(|err| err.into_inner()).take();
+            }
+            result
+        }
     }
 
     fn warn_default_failure(probe: &DeviceProbe) {
-        static LAST: Mutex<Option<LastWarning>> = Mutex::new(None);
-        let attempts = {
-            let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
-            warning_count(&mut last, probe, Instant::now())
+        let Some(attempts) = DEFAULT_WARNINGS.count(probe, Instant::now()) else {
+            return;
         };
-        let Some(attempts) = attempts else { return };
         let (failing_step, hr, fmt_count) = probe.spatial.summary();
         let mix_desc = match probe.mix_format {
             Some(m) => format!(
@@ -604,7 +612,7 @@ mod win_probe {
 
         #[test]
         fn counts_identical_warnings_and_reports_changed_probes_immediately() {
-            let mut last = None;
+            let warnings = FailureWarnings::default();
             let start = Instant::now();
             let mut probe = DeviceProbe {
                 id: Some("headset".into()),
@@ -613,29 +621,33 @@ mod win_probe {
                 mix_format: None,
                 spatial: SpatialStep::PostFormatStage { format_count: 1 },
             };
-            assert_eq!(warning_count(&mut last, &probe, start), Some(1));
+            assert_eq!(warnings.count(&probe, start), Some(1));
             let before = start + Duration::from_secs(29);
             for _ in 0..99 {
-                assert_eq!(warning_count(&mut last, &probe, before), None);
+                assert_eq!(warnings.count(&probe, before), None);
             }
             let next = start + Duration::from_secs(30);
-            assert_eq!(warning_count(&mut last, &probe, next), Some(100));
-            assert_eq!(warning_count(&mut last, &probe, next), None);
+            assert_eq!(warnings.count(&probe, next), Some(100));
+            assert_eq!(warnings.count(&probe, next), None);
             let later = next + Duration::from_secs(60);
-            assert_eq!(warning_count(&mut last, &probe, later), Some(2));
+            assert_eq!(warnings.count(&probe, later), Some(2));
             probe.id = Some("speakers".into());
-            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            assert_eq!(warnings.count(&probe, later), Some(1));
             probe.spatial = SpatialStep::ActivateFailed(1);
-            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            assert_eq!(warnings.count(&probe, later), Some(1));
             probe.spatial = SpatialStep::ActivateFailed(2);
-            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            assert_eq!(warnings.count(&probe, later), Some(1));
             probe.mix_format = Some(MixFormatInfo {
                 channels: 2,
                 sample_rate: 48000,
                 bits_per_sample: 32,
                 format_tag: 3,
             });
-            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            assert_eq!(warnings.finish_recovery(0x100), 0x100);
+            assert_eq!(warnings.count(&probe, later), None);
+            assert_eq!(warnings.finish_recovery(0x101), 0x101);
+            assert_eq!(warnings.count(&probe, later), Some(1));
         }
     }
 }
