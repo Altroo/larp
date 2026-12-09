@@ -246,6 +246,10 @@ pub extern "system" fn XApuConnect(
             pcm_scratch: Vec::new(),
         }),
     });
+    static PITCH_PROBE_CONNECTS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+    if take_pitch_probe_slot(input.process, 1, &PITCH_PROBE_CONNECTS) {
+        tracing::info!(process = input.process, frames_per_output = input.frames_per_output, "XApu converter connected");
+    }
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
@@ -253,10 +257,6 @@ pub extern "system" fn XApuConnect(
             result_event: event,
         });
         handle.write(Box::into_raw(connection));
-    }
-    static PITCH_PROBE_CONNECTS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
-    if take_pitch_probe_slot(input.process, 1, &PITCH_PROBE_CONNECTS) {
-        tracing::info!(process = input.process, frames_per_output = input.frames_per_output, "XApu converter connected");
     }
     S_OK
 }
