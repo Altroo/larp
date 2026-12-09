@@ -336,8 +336,11 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             // A later record of a key (one stored again after a bad read)
             // wins. Past the entry limit (a store written by a build
             // without one) the rest stay on disk, not in memory.
-            if map.len() < store.max_entries || map.contains_key(&key) {
+            if map.len() < store.max_entries {
                 map.insert(key, loc);
+            } else if let Some(previous) = map.get_mut(&key) {
+                // Replacing with insert can reserve another table when this one is full.
+                *previous = loc;
             }
             data_end = data_end.max(loc.offset + loc.record_len());
         }
@@ -1042,6 +1045,13 @@ mod tests {
                 WriteOutcome::Stored
             ));
         }
+        // A bad read drops a key. A successful retry appends a newer record for it.
+        unlimited.index.write().unwrap().remove(&entries[0].key);
+        let repair_offset = files.data_end;
+        assert!(matches!(
+            append_entry(&unlimited, &mut files, &entries[0], &mut write_buf).expect("repair"),
+            WriteOutcome::Stored
+        ));
         let data_end = files.data_end;
         drop(files);
         READER.with(|c| c.borrow_mut().open = None);
@@ -1049,11 +1059,13 @@ mod tests {
         let mut limited = Store::new(&dir.0, 64 << 20);
         limited.max_entries = 3;
         let mut files = load(&limited, &dir.0).expect("reload limited");
-        assert_eq!(
-            limited.index.read().unwrap().len(),
-            3,
-            "only the limit is held in memory"
-        );
+        {
+            let index = limited.index.read().unwrap();
+            assert_eq!(index.len(), 3, "only the limit is held in memory");
+            assert_eq!(index[&entries[0].key].offset, repair_offset, "the latest repair wins");
+            let initial = IndexMap::with_capacity_and_hasher(limited.max_entries, Default::default());
+            assert_eq!(index.capacity(), initial.capacity(), "a repair must not grow a full index");
+        }
         assert_eq!(
             files.data_end, data_end,
             "records past the limit are kept on disk, not overwritten"
