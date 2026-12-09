@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: 47d22951597f97274280e87730090b682c3534d4
+          ref: c4b182817f0812321f71957c4d0e4d99498fb9f5
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -40,6 +40,9 @@ jobs:
             done
             echo "All linux/ scripts passed LF and bash -n checks."
           fi
+
+      - name: Test PR guardrail cache classification
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
       - name: Validate locales JSON files
         run: |
@@ -121,7 +124,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: 47d22951597f97274280e87730090b682c3534d4
+          ref: c4b182817f0812321f71957c4d0e4d99498fb9f5
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
@@ -160,6 +163,10 @@ jobs:
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo check --workspace --features diagnostics
+
+      - name: Run shader tests with diagnostics
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test -p larp-shader --features diagnostics
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
