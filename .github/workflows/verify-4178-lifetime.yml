@@ -1,0 +1,73 @@
+name: Verify invalidated heap snapshot lifetime
+on:
+  push:
+    branches: [ci/4178-span-lifetime]
+permissions:
+  contents: read
+jobs:
+  measurement:
+    name: Measure base, PR and fix on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Compare base and proposed code under the same descriptor churn
+        run: python .github/validation/4178/run.py
+  windows:
+    name: Verify snapshot release on Windows
+    runs-on: windows-latest
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e8aec6c1c592058b261df126c88065aa531fb908
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Reproduce the stale owner on the unmodified PR
+        run: |
+          set -euo pipefail
+          python - <<'PYTHON'
+          import subprocess
+          from pathlib import Path
+          file = "crates/larp-gpu/src/draw.rs"
+          path = Path(file)
+          fixed = path.read_text(encoding="utf-8")
+          start = fixed.index("    #[test]\n    fn invalidating_spans_releases_the_cache_reference")
+          end = fixed.index("    #[test]", start + 12)
+          regression = fixed[start:end]
+          old = subprocess.check_output(["git", "show", "HEAD^:" + file], text=True, encoding="utf-8")
+          marker = "    #[test]\n    fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames"
+          assert old.count(marker) == 1
+          path.write_text(old.replace(marker, regression + marker), encoding="utf-8")
+          PYTHON
+          if cargo test --locked -p larp-gpu --lib invalidating_spans_releases_the_cache_reference > old.log 2>&1; then
+            cat old.log
+            exit 1
+          fi
+          grep -F 'the invalidated cache still owns the removed copy' old.log
+          git restore -- crates/larp-gpu/src/draw.rs
+          git diff --exit-code
+      - name: Check the fixed snapshot and existing heap pass tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p larp-gpu --lib picks_tests:: | tee picks.log
+          grep -F 'invalidating_spans_releases_the_cache_reference_but_preserves_active_readers ... ok' picks.log
+          cargo test --locked -p larp-gpu --lib --features diagnostics picks_tests::
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+      - name: Check native PSO blob scoping
+        run: |
+          set -euo pipefail
+          cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory | tee pso.log
+          grep -F 'legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory ... ok' pso.log
+      - name: Check diagnostics and build release
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --features diagnostics
+          cargo build --locked --release -p larp
