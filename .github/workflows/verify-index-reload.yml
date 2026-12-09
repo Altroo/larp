@@ -1,0 +1,34 @@
+name: DirectStorage index reload on Windows
+on:
+  push:
+    branches: [ci/3629-reload-index-bound]
+permissions:
+  contents: read
+jobs:
+  reload:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b2ef056f57e9b1a873fb68c5683b3a01afd4cedd
+          persist-credentials: false
+      - name: Verify regression on the unmodified PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin e3587155b946f4a171c12523acef900346da90d3
+          git restore --source=FETCH_HEAD -- crates/larp-hle/src/modules/dstorage/store.rs
+          if cargo test --locked -p larp-hle --lib index_entries_are_limited_apart_from_the_data_cap > baseline.log 2>&1; then
+            cat baseline.log
+            exit 1
+          fi
+          tail -24 baseline.log
+          grep -F "a repair must not grow a full index" baseline.log
+          git restore --source=HEAD -- crates/larp-hle/src/modules/dstorage/store.rs
+      - name: Test the reviewed store fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD -- crates/larp-hle/src/modules/dstorage/store.rs
+          cargo test --locked -p larp-hle --lib dstorage::store::tests:: | tee fixed.log
+          grep -F "index_entries_are_limited_apart_from_the_data_cap ... ok" fixed.log
