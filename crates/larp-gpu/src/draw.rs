@@ -8225,6 +8225,32 @@ mod picks_tests {
     }
 
     #[test]
+    fn heap_pass_frame_gate_admits_concurrent_recorders_at_most_once() {
+        let gate = AtomicU64::new(0);
+        let race = |frames: [u64; 4]| {
+            let start = std::sync::Barrier::new(frames.len());
+            std::thread::scope(|scope| {
+                let workers = frames.map(|frame| {
+                    let (start, gate) = (&start, &gate);
+                    scope.spawn(move || {
+                        start.wait();
+                        admit_heap_pass_frame(gate, frame).then_some(frame)
+                    })
+                });
+                workers.into_iter().filter_map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+            })
+        };
+
+        assert_eq!(race([40; 4]), [40]);
+        let admitted = race([41, 42, 41, 42]);
+        // If 42 arrives first, both copies of 41 are stale.
+        assert!(admitted.iter().filter(|&&frame| frame == 41).count() <= 1);
+        assert_eq!(admitted.iter().filter(|&&frame| frame == 42).count(), 1);
+        assert!(!admit_heap_pass_frame(&gate, 41));
+        assert!(!admit_heap_pass_frame(&gate, 42));
+    }
+
+    #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
         let gate = AtomicU64::new(0);
         let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
