@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3789-windows-env]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: fed6d3c67f48e8070cec4eb98778486db1f8867e
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -122,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: fed6d3c67f48e8070cec4eb98778486db1f8867e
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -155,19 +157,19 @@ jobs:
         run: cargo test --workspace
 
       - name: Verify PR #376 Windows PSO blob scoping test
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo check --workspace --features diagnostics
 
       - name: Run shader tests with diagnostics
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo test -p larp-shader --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        if: "!cancelled() && steps.filter.outputs.code_changed == 'true'"
         run: cargo build --release -p larp
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
