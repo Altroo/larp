@@ -702,38 +702,40 @@ fn trim_copy_runs_scratch(
     // HashMap capacity excludes the BTreeMap nodes owned by each value.
     // Keep an O(1) count of those nodes so checking the bound adds no scan
     // over the copy planner's hot path.
-    if batch_len < COPY_RUNS_SPAN_KEEP_ENTRIES
-        && (run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES
-            || *retained_spans > COPY_RUNS_SPAN_KEEP_ENTRIES)
-    {
+    let release_buckets = batch_len < COPY_RUNS_SPAN_KEEP_ENTRIES
+        && run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES;
+    // One batch can add at most one span per copy. Anything beyond that
+    // working set can accumulate from destinations used only in older batches.
+    if release_buckets || *retained_spans > batch_len.max(COPY_RUNS_SPAN_KEEP_ENTRIES) {
         run_map.clear();
         *retained_spans = 0;
-        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
+        if release_buckets {
             run_map.shrink_to_fit();
         }
     }
 }
 
+thread_local! {
+    static COPY_RUNS_SCRATCH: std::cell::RefCell<(
+        Vec<(usize, u64, u64, u32)>,
+        Vec<u8>,
+        Spans,
+        FastMap<usize, GenSpans>,
+        usize,
+        Vec<u64>,
+        u32,
+    )> = std::cell::RefCell::new((
+        Vec::new(),
+        Vec::new(),
+        Spans::default(),
+        FastMap::default(),
+        0,
+        Vec::new(),
+        0,
+    ));
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
-    thread_local! {
-        static COPY_RUNS_SCRATCH: std::cell::RefCell<(
-            Vec<(usize, u64, u64, u32)>,
-            Vec<u8>,
-            Spans,
-            FastMap<usize, GenSpans>,
-            usize,
-            Vec<u64>,
-            u32,
-        )> = std::cell::RefCell::new((
-            Vec::new(),
-            Vec::new(),
-            Spans::default(),
-            FastMap::default(),
-            0,
-            Vec::new(),
-            0,
-        ));
-    }
     COPY_RUNS_SCRATCH.with(|cell| {
         let (
             items, state, cluster_spans, run_map, retained_spans, scratch, gen_ctr,
@@ -1093,6 +1095,33 @@ mod copy_runs_tests {
             bytes_before - bytes_after, span_entries_before, span_entries_after
         );
         assert_eq!(span_entries_before, 20_000);
+    }
+
+    #[test]
+    fn sustained_large_batches_bound_spans_from_old_destinations() {
+        const DESTINATIONS: usize = 2048;
+        const COPIES: usize = DESTINATIONS * 2;
+        let mut peak_retained = 0;
+        for batch in 0..32 {
+            // Both writes survive, but the second overlaps the first for each
+            // destination. Each new batch uses a different set of buffers.
+            let runs = copy_runs_core(COPIES, |i| {
+                let to = batch * DESTINATIONS + i % DESTINATIONS;
+                let at = if i < DESTINATIONS { 0 } else { 4 };
+                (to, at, 8)
+            });
+            assert_eq!(runs.len(), 2);
+            assert!(runs[0].iter().copied().eq(0..DESTINATIONS));
+            assert!(runs[1].iter().copied().eq(DESTINATIONS..COPIES));
+            COPY_RUNS_SCRATCH.with(|cell| {
+                let (_, _, _, map, retained, _, _) = &*cell.borrow();
+                let actual: usize = map.values().map(|entry| entry.spans.0.len()).sum();
+                assert_eq!(actual, *retained);
+                assert!(map.capacity() >= DESTINATIONS, "large batches reuse the buckets");
+                peak_retained = peak_retained.max(actual);
+            });
+        }
+        assert!(peak_retained <= COPIES, "retained {peak_retained} spans between batches");
     }
 
     #[test]
