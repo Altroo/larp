@@ -17,8 +17,12 @@ jobs:
           ref: 58c59193a90a586eb8c1e0587958a3b018f22cb2
           persist-credentials: false
       - name: Capture two samples using the documented PID assignment and filter
-        shell: ${{ matrix.shell }}
+        shell: pwsh
+        env:
+          CAPTURE_SHELL: ${{ matrix.shell }}
         run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'verify-cim.ps1'
+          @'
           $ErrorActionPreference = 'Stop'
           $shellPid = $PID
           $parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
@@ -43,3 +47,6 @@ jobs:
               if ($m.samples -ne 2 -or $m.min -le 0) { throw "Missing numeric readings for $name" }
           }
           "PowerShell $($PSVersionTable.PSVersion): shell PID $PID, selected $ProcessId ($($target.ProcessName)), matched $($p.IDProcess), two valid samples for each counter."
+          '@ | Set-Content -Path $probe -Encoding utf8
+          & "$env:CAPTURE_SHELL.exe" -NoProfile -NonInteractive -File $probe
+          exit $LASTEXITCODE
