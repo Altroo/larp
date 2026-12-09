@@ -477,10 +477,13 @@ static CONTEXTS: Mutex<Option<[usize; 6]>> = Mutex::new(None);
 
 pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) -> HRESULT {
     if contexts.is_null() {
+        tracing::warn!(result = "E_INVALIDARG", "SHAPE context allocation: null request");
         return E_INVALIDARG;
     }
     let mut allocated = lock(&CONTEXTS);
     if allocated.is_some() {
+        drop(allocated);
+        tracing::warn!(result = "E_FAIL", "SHAPE context allocation: already allocated");
         return E_FAIL;
     }
     // SAFETY: the title passes its request; packed fields are copied out.
@@ -497,6 +500,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
                 arrays.iter().for_each(|&p| heap_free(p.cast()));
                 drop(allocated);
                 refusal.report();
+                tracing::warn!(xma_contexts = counts[4], result = "E_OUTOFMEMORY", "SHAPE context allocation");
                 return E_OUTOFMEMORY;
             }
         };
@@ -511,6 +515,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    drop(xma);
+    drop(allocated);
+    tracing::info!(xma_contexts = counts[4], result = "S_OK", "SHAPE context allocation");
     S_OK
 }
 
