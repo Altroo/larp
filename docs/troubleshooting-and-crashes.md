@@ -27,7 +27,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
     ```
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
-- **NVIDIA, removal minutes into play with the shader heap already set:** in older builds, `no breadcrumbs (... 0x887A0004)` means device-removed data was off. The following `0x887A0005` records the device removal. Compare one change per run, each until it crashes or clearly outlasts the usual time.
+- **NVIDIA, removal minutes into play with the shader heap already set:** in older builds, `no breadcrumbs (... 0x887A0004)` reports a failed breadcrumb query. Check the startup log for DRED status and the separate device-removal reason. Compare one change per run, each until it crashes or clearly outlasts the usual time.
   The bundled Windows launcher clears inherited `LARP_*` variables. In `Larp\bin\launch.ps1`, add one of the lines below immediately after the `Get-ChildItem env:LARP_*` cleanup line. Start your usual Series script and remove the added line after the run.
   1. `$env:LARP_D3D12_DRED = '1'` enables device-removal diagnostics. Check `logs\play.log` (also `logs\play.log.err` while LARP is running) for `device-removed data on`. If the log says `this D3D12 gave no settings for it`, the runtime could not enable DRED. Attach the removal log with the startup shader heap size, submission count, breadcrumbs and any fault address. Empty breadcrumbs and no fault address leave the cause unknown.
   2. `$env:LARP_BYTE_VIEWS = '0'` selects buffer views by element instead of the 1.620 byte-offset views.
