@@ -13,7 +13,8 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -37,6 +38,24 @@ const BAD_PACKET: HRESULT = 0x8AC8_1008_u32 as i32;
 const DECODE_OPUS: u32 = 1;
 const DECODE_CONVERT_OPUS: u32 = 2;
 const CONVERT_PCM: u32 = 3;
+
+// Temporary probe for #3794. Each mode emits one connection and eight processed-command records.
+fn take_pitch_probe_slot(process: u32, limit: u8, counters: &[AtomicU8; 2]) -> bool {
+    let index = match process {
+        DECODE_CONVERT_OPUS => 0,
+        CONVERT_PCM => 1,
+        _ => return false,
+    };
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("LARP_XAPU_PITCH_PROBE").is_ok_and(|value| value == "1")) {
+        return false;
+    }
+    counters[index]
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < limit).then(|| count + 1)
+        })
+        .is_ok()
+}
 
 const ACTIVATE: u32 = 1;
 const DEACTIVATE: u32 = 2;
@@ -234,6 +253,10 @@ pub extern "system" fn XApuConnect(
             result_event: event,
         });
         handle.write(Box::into_raw(connection));
+    }
+    static PITCH_PROBE_CONNECTS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+    if take_pitch_probe_slot(input.process, 1, &PITCH_PROBE_CONNECTS) {
+        tracing::info!(process = input.process, frames_per_output = input.frames_per_output, "XApu converter connected");
     }
     S_OK
 }
@@ -477,6 +500,8 @@ impl Stream {
             }
         }
         let total_input_frames = converter.input_frames();
+        let queued_before = converter.output.len() / channels;
+        let pitch_before = converter.pitch;
         let used = converter.run(command.target_pitch, command.pitch_ramp);
         let used_here = used.min(total_input_frames);
 
@@ -519,6 +544,21 @@ impl Stream {
         // command, an internal value, input frames kept unconverted.
         let kept = converter.input_frames() as u64;
         result.state_data = (left as u64).min(0xffff) | (used_here as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
+
+        static PITCH_PROBE_COMMANDS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+        if take_pitch_probe_slot(connection.process, 8, &PITCH_PROBE_COMMANDS) {
+            let (stream, sequence) = (command.id.stream, command.id.sequence);
+            let (target_pitch, pitch_ramp, output_bytes) = (command.target_pitch, command.pitch_ramp, result.output_length);
+            tracing::info!(
+                process = connection.process,
+                stream, sequence, channels, input_length,
+                start_pitch = converter.start_pitch, pitch_before, target_pitch, pitch_ramp,
+                result_pitch = converter.pitch,
+                queued_before, queued_after = left, input_frames_used = used_here,
+                output_frames = give, output_bytes, deinterleaved,
+                "XApu converter pitch probe"
+            );
+        }
     }
 }
 
