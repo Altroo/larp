@@ -1,0 +1,69 @@
+name: Verify rebased Linux launcher
+on:
+  push:
+    branches: [ci/2320-linux-launcher]
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f6b572f0ce138d00842eb3776ad9f5ccb9bf7dd8
+          persist-credentials: false
+      - name: Check shell syntax and LF for each file
+        run: |
+          for script in linux/*.sh linux/*.env linux/tests/*.sh; do
+            bash -n "$script"
+            if LC_ALL=C grep -q $'\r' "$script"; then
+              echo "CR byte in $script"
+              exit 1
+            fi
+          done
+      - name: Run ShellCheck
+        run: shellcheck -s bash linux/*.sh linux/tests/*.sh
+      - name: Run Linux launcher suites
+        run: |
+          bash linux/tests/vkd3d-defaults.sh
+          bash linux/tests/reexec-in-nix.sh
+          bash linux/tests/inhibit-idle.sh
+      - name: Probe the upstream v3.1 and v3.2 DLLs using the launcher
+        run: |
+          set -eu -o pipefail
+          work="$RUNNER_TEMP/probe"
+          mkdir -p "$work/game" "$work/proton/files/lib/wine/vkd3d-proton/x86_64-windows" target/x86_64-pc-windows-msvc/release
+          touch "$work/game/game_scarlett_master.exe" target/x86_64-pc-windows-msvc/release/larp.exe "$work/proton/proton"
+          export LARP_LINUX_CONFIG=/dev/null LARP_HOME="$work/larp" PROTONPATH="$work/proton"
+          for version in 3.1 3.2; do
+            release="vkd3d-proton-$version"
+            curl --fail --silent --show-error --location "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$version/$release.tar.zst" -o "$work/archive"
+            case "$version" in
+              3.1) digest=b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b ;;
+              3.2) digest=48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b ;;
+            esac
+            echo "$digest  $work/archive" | sha256sum --check
+            tar --zstd -xOf "$work/archive" "$release/x64/d3d12core.dll" > "$PROTONPATH/files/lib/wine/vkd3d-proton/x86_64-windows/d3d12core.dll"
+            for blobs in 1 0; do
+              echo "vkd3d-proton $version / LARP_PIPELINE_BLOBS=$blobs / --gpu nvidia"
+              LARP_PIPELINE_BLOBS="$blobs" bash linux/run.sh --print-env --gpu nvidia "$work/game" | tee "$work/env"
+              field() { sed -n "s/^$1:[[:space:]]*//p" "$work/env"; }
+              test "$(field vkd3d-proton)" = "$version.0"
+              test "$(field __GL_SHADER_DISK_CACHE_SIZE)" = 4026531840
+              test "$(field __GL_SHADER_DISK_CACHE_SKIP_CLEANUP)" = ""
+              test "$(field VKD3D_DISABLE_EXTENSIONS)" = VK_NV_raw_access_chains
+              if [[ "$blobs" = 1 ]]; then
+                test "$(field VKD3D_CONFIG)" = pipeline_library_app_cache,no_descriptor_heap
+              else
+                test "$(field VKD3D_CONFIG)" = no_descriptor_heap
+              fi
+              if [[ "$version" = 3.2 && "$blobs" = 1 ]]; then
+                test "$(field VKD3D_SHADER_CACHE_PATH)" = 0
+              else
+                test "$(field VKD3D_SHADER_CACHE_PATH)" = ""
+              fi
+            done
+          done
