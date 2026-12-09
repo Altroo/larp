@@ -46,6 +46,7 @@ jobs:
             }
 
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== 'open') return;
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner,
               repo,

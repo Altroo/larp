@@ -9,7 +9,7 @@ const script = execFileSync('ruby', ['-ryaml', '-e', `
 `, workflow], { encoding: 'utf8' });
 const runGuardrails = new Function('context', 'github', 'return (async () => {\n' + script + '\n})();');
 
-async function classify(files, changedFiles = files.length) {
+async function classify(files, changedFiles = files.length, state = 'open') {
   const result = { added: [] };
   const context = {
     repo: { owner: 'owner', repo: 'repo' },
@@ -18,7 +18,7 @@ async function classify(files, changedFiles = files.length) {
       workflow_run: { pull_requests: [{ number: 1, base: { repo: { id: 2 } } }] },
     },
   };
-  const pr = { number: 1, base: { ref: 'main' }, changed_files: changedFiles };
+  const pr = { number: 1, state, base: { ref: 'main' }, changed_files: changedFiles };
   const pulls = { get: async () => ({ data: pr }), listFiles() {} };
   const issues = {
     listComments() {},
@@ -34,6 +34,11 @@ async function classify(files, changedFiles = files.length) {
 }
 
 const cache = 'crates/larp-gpu/src/shader_cache.rs';
+test('a closed explicitly associated PR receives no label changes or comment', async () => {
+  const result = await classify([{ filename: cache }], 1, 'closed');
+  assert.deepEqual(result, { added: [] });
+});
+
 for (const [name, file, affectsCache] of [
   ['GPU shader cache implementation', { filename: cache }, true],
   ['implementation renamed away', { filename: 'moved.rs', previous_filename: cache }, true],
