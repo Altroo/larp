@@ -1116,6 +1116,7 @@ mod copy_runs_tests {
                 let (_, _, _, map, retained, _, _) = &*cell.borrow();
                 let actual: usize = map.values().map(|entry| entry.spans.0.len()).sum();
                 assert_eq!(actual, *retained);
+                assert!(map.capacity() >= DESTINATIONS, "large batches reuse the buckets");
                 peak_retained = peak_retained.max(actual);
             });
         }
