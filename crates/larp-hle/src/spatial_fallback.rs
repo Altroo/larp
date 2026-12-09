@@ -11,7 +11,7 @@
 //! setups).
 //!
 //! Failure path (`ret == 0`):
-//! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
+//! 1. Probes the failed `IMMDevice` and reports changes or periodic counts,
 //!    naming the failing read-only COM step and `HRESULT` when
 //!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
 //!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
@@ -260,7 +260,9 @@ impl SpatialStep {
 mod win_probe {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
+    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
@@ -289,7 +291,7 @@ mod win_probe {
         pid: 0,
     };
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct MixFormatInfo {
         channels: u16,
         sample_rate: u32,
@@ -297,12 +299,74 @@ mod win_probe {
         format_tag: u16,
     }
 
+    #[derive(Clone, PartialEq, Eq)]
     struct DeviceProbe {
         id: Option<String>,
         friendly_name: Option<String>,
         form_factor: Option<u32>,
         mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
+    }
+
+    struct LastWarning {
+        probe: DeviceProbe,
+        emitted_at: Instant,
+        pending: u32,
+    }
+
+    fn warning_count(
+        last: &mut Option<LastWarning>,
+        probe: &DeviceProbe,
+        now: Instant,
+    ) -> Option<u32> {
+        if let Some(last) = last
+            && last.probe == *probe
+        {
+            last.pending = last.pending.saturating_add(1);
+            if now.duration_since(last.emitted_at) < Duration::from_secs(30) {
+                return None;
+            }
+            last.emitted_at = now;
+            return Some(std::mem::take(&mut last.pending));
+        }
+        *last = Some(LastWarning {
+            probe: probe.clone(),
+            emitted_at: now,
+            pending: 0,
+        });
+        Some(1)
+    }
+
+    fn warn_default_failure(probe: &DeviceProbe) {
+        static LAST: Mutex<Option<LastWarning>> = Mutex::new(None);
+        let attempts = {
+            let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+            warning_count(&mut last, probe, Instant::now())
+        };
+        let Some(attempts) = attempts else { return };
+        let (failing_step, hr, fmt_count) = probe.spatial.summary();
+        let mix_desc = match probe.mix_format {
+            Some(m) => format!(
+                "{}ch {}Hz {}bit tag=0x{:04x}",
+                m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
+            ),
+            None => "unavailable".to_string(),
+        };
+        let hr_desc = match hr {
+            Some(code) => format!("0x{code:08x}"),
+            None => "unavailable".to_string(),
+        };
+        tracing::warn!(
+            endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+            endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
+            form_factor = ?probe.form_factor,
+            mix_format = %mix_desc,
+            failing_step,
+            hresult = %hr_desc,
+            spatial_formats = fmt_count,
+            attempts_since_report = attempts,
+            "audio: spatial init failed on default endpoint"
+        );
     }
 
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
@@ -429,28 +493,7 @@ mod win_probe {
             let borrowed: ManuallyDrop<IMMDevice> =
                 ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
             let probe = unsafe { probe_device(&borrowed) };
-            let (failing_step, hr, fmt_count) = probe.spatial.summary();
-            let mix_desc = match probe.mix_format {
-                Some(m) => format!(
-                    "{}ch {}Hz {}bit tag=0x{:04x}",
-                    m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
-                ),
-                None => "unavailable".to_string(),
-            };
-            let hr_desc = match hr {
-                Some(code) => format!("0x{code:08x}"),
-                None => "unavailable".to_string(),
-            };
-            tracing::warn!(
-                endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
-                form_factor = ?probe.form_factor,
-                mix_format = %mix_desc,
-                failing_step,
-                hresult = %hr_desc,
-                spatial_formats = fmt_count,
-                "audio: spatial init failed on default endpoint"
-            );
+            warn_default_failure(&probe);
 
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
@@ -553,6 +596,47 @@ mod win_probe {
         }
 
         0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn counts_identical_warnings_and_reports_changed_probes_immediately() {
+            let mut last = None;
+            let start = Instant::now();
+            let mut probe = DeviceProbe {
+                id: Some("headset".into()),
+                friendly_name: None,
+                form_factor: None,
+                mix_format: None,
+                spatial: SpatialStep::PostFormatStage { format_count: 1 },
+            };
+            assert_eq!(warning_count(&mut last, &probe, start), Some(1));
+            let before = start + Duration::from_secs(29);
+            for _ in 0..99 {
+                assert_eq!(warning_count(&mut last, &probe, before), None);
+            }
+            let next = start + Duration::from_secs(30);
+            assert_eq!(warning_count(&mut last, &probe, next), Some(100));
+            assert_eq!(warning_count(&mut last, &probe, next), None);
+            let later = next + Duration::from_secs(60);
+            assert_eq!(warning_count(&mut last, &probe, later), Some(2));
+            probe.id = Some("speakers".into());
+            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(1);
+            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(2);
+            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+            probe.mix_format = Some(MixFormatInfo {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                format_tag: 3,
+            });
+            assert_eq!(warning_count(&mut last, &probe, later), Some(1));
+        }
     }
 }
 
