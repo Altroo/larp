@@ -63,6 +63,11 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (15 x 9 groups over the
+    // 120 x 68 grid of 16 x 16-pixel tiles, one console wave an 8 x 8 block of tiles). After #432
+    // landed, without this rule it falls through to approximate local waves on 32-lane hosts,
+    // leaving 16 x 16-pixel blocks in local-light shadows.
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
