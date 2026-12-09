@@ -258,7 +258,7 @@ fn stage_kept(
     blobs: &[(&str, Source<'_>)],
     manifest_len: usize,
     link: impl Fn(&Path, &Path) -> std::io::Result<()>,
-    free: impl FnOnce(&Path) -> u64,
+    free: impl FnOnce(&Path) -> Option<u64>,
 ) -> std::io::Result<()> {
     let mut needed = manifest_len as u64;
     let mut copies = Vec::new();
@@ -274,7 +274,7 @@ fn stage_kept(
             }
         }
     }
-    if !copies.is_empty() && needed > free(staged) {
+    if !copies.is_empty() && needed > free(staged).unwrap_or(0) {
         return Err(std::io::ErrorKind::StorageFull.into());
     }
     for (from, to) in copies {
@@ -345,14 +345,14 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     let needed = manifest_len as u64 + 3 + 4 + 4;
     let staged = root.join("too-small");
     std::fs::create_dir(&staged).unwrap();
-    let error = stage_kept(&staged, &blobs, manifest_len, link, |_| needed - 1).unwrap_err();
+    let error = stage_kept(&staged, &blobs, manifest_len, link, |_| Some(needed - 1)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     assert!(!staged.join("1").exists() && !staged.join("3").exists());
     assert_eq!(std::fs::read(&old).unwrap(), b"keep");
 
     let staged = root.join("fits");
     std::fs::create_dir(&staged).unwrap();
-    stage_kept(&staged, &blobs, manifest_len, link, |_| needed).unwrap();
+    stage_kept(&staged, &blobs, manifest_len, link, |_| Some(needed)).unwrap();
     assert_eq!(std::fs::metadata(staged.join("2")).unwrap().len(), 0);
     for i in [1, 3] {
         assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
@@ -363,7 +363,12 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     // Across volumes all three kept blobs need copies. Only the destination is short.
     let error = stage_kept(&staged, &blobs, manifest_len,
         |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
-        |dir| if dir == staged { needed } else { u64::MAX },
+        |dir| Some(if dir == staged { needed } else { u64::MAX }),
+    ).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
+    let error = stage_kept(&staged, &blobs, manifest_len,
+        |_, _| Err(std::io::ErrorKind::CrossesDevices.into()), |_| None,
     ).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
