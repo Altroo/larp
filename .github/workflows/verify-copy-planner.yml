@@ -1,0 +1,53 @@
+name: Validate copy planner retention on Windows
+on:
+  push:
+    branches: [ci/4600-rotating-destinations]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4b5f715e3b58b41cbe852e332b0b1dbb1236bdb0
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Reproduce the retention on PR 4600
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 71d50fa408ab3fddc09251303f61f8e52eea8534
+          git restore --source=FETCH_HEAD -- crates/larp-gpu/src/host.rs
+          if cargo test --locked -p larp-gpu --lib sustained_large_batches_bound_spans_from_old_destinations > baseline.log 2>&1; then
+            cat baseline.log
+            exit 1
+          fi
+          tail -25 baseline.log
+          grep -F 'retained 65536 spans between batches' baseline.log
+          git restore --source=HEAD -- crates/larp-gpu/src/host.rs
+          git diff --exit-code HEAD -- crates/larp-gpu/src/host.rs
+      - name: Run the corrected copy planner and its ordering tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p larp-gpu --lib copy_runs_tests:: -- --nocapture | tee fixed.log
+          grep -F 'sustained_large_batches_bound_spans_from_old_destinations ... ok' fixed.log
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+      - name: Verify native PSO blob scoping
+        run: |
+          set -euo pipefail
+          cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory | tee pso.log
+          grep -F 'legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory ... ok' pso.log
+      - name: Check diagnostics and shader tests
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --features diagnostics
+          cargo test --locked -p larp-shader --features diagnostics
+      - name: Build the release binary
+        run: cargo build --locked --release -p larp
