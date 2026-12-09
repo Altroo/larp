@@ -2047,7 +2047,60 @@ mod retirement_batch_tests {
             max.fetch_max(h, Ordering::Relaxed);
         }
 
-        fn run_vec_deque(metrics: Arc<LockMetrics>) -> std::time::Duration {
+        #[derive(Clone, Copy)]
+        struct Sample {
+            producer_wait_ms: f64,
+            producer_hold_ms: f64,
+            producer_max_hold_us: f64,
+            drainer_wait_ms: f64,
+            drainer_hold_ms: f64,
+            drainer_max_hold_us: f64,
+            wall_ms: f64,
+            idle_capacity_bytes: usize,
+        }
+
+        impl Sample {
+            fn from_metrics(
+                metrics: &LockMetrics,
+                wall: std::time::Duration,
+                capacity: usize,
+            ) -> Self {
+                Self {
+                    producer_wait_ms: metrics.producer_wait_ns.load(Ordering::Relaxed) as f64
+                        / 1_000_000.0,
+                    producer_hold_ms: metrics.producer_hold_ns.load(Ordering::Relaxed) as f64
+                        / 1_000_000.0,
+                    producer_max_hold_us: metrics.producer_hold_max_ns.load(Ordering::Relaxed)
+                        as f64
+                        / 1_000.0,
+                    drainer_wait_ms: metrics.drainer_wait_ns.load(Ordering::Relaxed) as f64
+                        / 1_000_000.0,
+                    drainer_hold_ms: metrics.drainer_hold_ns.load(Ordering::Relaxed) as f64
+                        / 1_000_000.0,
+                    drainer_max_hold_us: metrics.drainer_hold_max_ns.load(Ordering::Relaxed)
+                        as f64
+                        / 1_000.0,
+                    wall_ms: wall.as_secs_f64() * 1_000.0,
+                    idle_capacity_bytes: capacity,
+                }
+            }
+        }
+
+        fn report_samples(
+            name: &str,
+            samples: &[Sample],
+            field: fn(&Sample) -> f64,
+            label: &str,
+        ) {
+            let mut values = samples.iter().map(field).collect::<Vec<_>>();
+            values.sort_by(f64::total_cmp);
+            let median = (values[4] + values[5]) / 2.0;
+            let p95 = values[9];
+            let max = values[9];
+            println!("{name} {label}: median {median:.3}, p95 {p95:.3}, max {max:.3}");
+        }
+
+        fn run_vec_deque(metrics: Arc<LockMetrics>) -> (std::time::Duration, usize) {
             RETIRED.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let progress = Arc::new(
                 (0..PRODUCERS)
@@ -2124,11 +2177,14 @@ mod retirement_batch_tests {
                     }
                 });
             });
-            assert_eq!(RETIRED.lock().unwrap().len(), 0);
-            started.elapsed()
+            let queue = RETIRED.lock().unwrap();
+            assert!(queue.entries.is_empty());
+            let idle_capacity_bytes =
+                queue.entries.capacity() * std::mem::size_of::<(u64, Retired)>();
+            (started.elapsed(), idle_capacity_bytes)
         }
 
-        fn run_retain_baseline(metrics: Arc<LockMetrics>) -> std::time::Duration {
+        fn run_retain_baseline(metrics: Arc<LockMetrics>) -> (std::time::Duration, usize) {
             let queue = Arc::new(std::sync::Mutex::new(Vec::<(u64, Retired)>::new()));
             let progress = Arc::new(
                 (0..PRODUCERS)
@@ -2210,33 +2266,84 @@ mod retirement_batch_tests {
                     }
                 });
             });
-            assert!(queue.lock().unwrap().is_empty());
-            started.elapsed()
+            let queue = queue.lock().unwrap();
+            assert!(queue.is_empty());
+            let idle_capacity_bytes = queue.capacity() * std::mem::size_of::<(u64, Retired)>();
+            (started.elapsed(), idle_capacity_bytes)
         }
 
-        let deque_metrics = Arc::new(LockMetrics::default());
-        let deque_wall = run_vec_deque(deque_metrics.clone());
-        let baseline_metrics = Arc::new(LockMetrics::default());
-        let baseline_wall = run_retain_baseline(baseline_metrics.clone());
+        const REPETITIONS: usize = 10;
+        let mut deque_samples = Vec::with_capacity(REPETITIONS);
+        let mut baseline_samples = Vec::with_capacity(REPETITIONS);
+        for repetition in 0..REPETITIONS {
+            // Each pair uses the same deterministic producer/fence/callback schedule.
+            // Alternate order to reduce measurement bias from always running one path first.
+            for deque_first in [repetition % 2 == 0, repetition % 2 != 0] {
+                let metrics = Arc::new(LockMetrics::default());
+                let (wall, capacity) = if deque_first {
+                    run_vec_deque(metrics.clone())
+                } else {
+                    run_retain_baseline(metrics.clone())
+                };
+                let sample = Sample::from_metrics(&metrics, wall, capacity);
+                if deque_first {
+                    deque_samples.push(sample);
+                } else {
+                    baseline_samples.push(sample);
+                }
+            }
+        }
 
-        for (name, metrics, wall) in [
-            ("RETIRED VecDeque prefix drain", deque_metrics, deque_wall),
-            (
-                "previous Vec retain/partition",
-                baseline_metrics,
-                baseline_wall,
-            ),
+        for (name, samples) in [
+            ("RETIRED VecDeque prefix drain", deque_samples.as_slice()),
+            ("previous Vec retain/partition", baseline_samples.as_slice()),
         ] {
             println!(
-                "{name}: {PRODUCERS} producers x {FENCES} fences x {CALLBACKS_PER_FENCE} callbacks per fence; producer mutex wait total {:.3} ms, hold total {:.3} ms, max hold {:.3} us; drainer mutex wait total {:.3} ms, hold total {:.3} ms, max hold {:.3} us; wall {:.3} ms",
-                metrics.producer_wait_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-                metrics.producer_hold_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-                metrics.producer_hold_max_ns.load(Ordering::Relaxed) as f64 / 1_000.0,
-                metrics.drainer_wait_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-                metrics.drainer_hold_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-                metrics.drainer_hold_max_ns.load(Ordering::Relaxed) as f64 / 1_000.0,
-                wall.as_secs_f64() * 1_000.0,
+                "{name}: {REPETITIONS} paired repetitions; {PRODUCERS} producers x {FENCES} fences x {CALLBACKS_PER_FENCE} callbacks per fence"
             );
+            report_samples(
+                name,
+                samples,
+                |sample| sample.producer_wait_ms,
+                "producer wait total ms",
+            );
+            report_samples(
+                name,
+                samples,
+                |sample| sample.producer_hold_ms,
+                "producer hold total ms",
+            );
+            report_samples(
+                name,
+                samples,
+                |sample| sample.producer_max_hold_us,
+                "producer max hold us",
+            );
+            report_samples(
+                name,
+                samples,
+                |sample| sample.drainer_wait_ms,
+                "drainer wait total ms",
+            );
+            report_samples(
+                name,
+                samples,
+                |sample| sample.drainer_hold_ms,
+                "drainer hold total ms",
+            );
+            report_samples(
+                name,
+                samples,
+                |sample| sample.drainer_max_hold_us,
+                "drainer max hold us",
+            );
+            report_samples(name, samples, |sample| sample.wall_ms, "wall ms");
+            let max_idle_capacity = samples
+                .iter()
+                .map(|sample| sample.idle_capacity_bytes)
+                .max()
+                .unwrap();
+            println!("{name} post-drain idle retained capacity: max {max_idle_capacity} B");
         }
     }
 
@@ -14011,21 +14118,6 @@ impl HostList {
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
-    }
-
-    /// Keeps two objects alive until the list is reset under a single lock.
-    pub(crate) fn keep_pair(&self, a: &impl Interface, b: &impl Interface) {
-        let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(a.as_raw() as usize)
-            && let Ok(obj) = a.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(obj);
-        }
-        if deferred.kept_ids.insert(b.as_raw() as usize)
-            && let Ok(obj) = b.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(obj);
-        }
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
