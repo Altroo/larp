@@ -1,8 +1,8 @@
-name: CI
+name: Issue 3794 audio diagnostic
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/3794-shape-probe]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: af5df77ee9574fa08919dda228674cb39be9b319
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -123,6 +124,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: af5df77ee9574fa08919dda228674cb39be9b319
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
@@ -175,6 +177,23 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Record the diagnostic executable hash
+        if: github.repository == 'Altroo/larp' && github.event_name == 'push' && github.actor == 'Altroo' && github.ref == 'refs/heads/ci/3794-shape-probe'
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash -Algorithm SHA256 target/release/larp.exe).Hash
+          "larp.exe SHA-256 (af5df77): $digest" >> $env:GITHUB_STEP_SUMMARY
+          Write-Output "larp.exe SHA-256 (af5df77): $digest"
+
+      - name: Upload the fork diagnostic for issue 3794
+        if: github.repository == 'Altroo/larp' && github.event_name == 'push' && github.actor == 'Altroo' && github.ref == 'refs/heads/ci/3794-shape-probe'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-3794-v1.3.0-af5df77
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
