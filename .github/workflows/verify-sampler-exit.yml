@@ -1,0 +1,39 @@
+name: Verify Linux sampler process exit
+on:
+  push:
+    branches: [ci/3730-linux-process-exit]
+
+permissions:
+  contents: read
+
+jobs:
+  procfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify contributor patch checksum
+        run: |
+          curl --fail --location --silent --show-error https://github.com/user-attachments/files/36049919/larpcity-pr-3730-process-exit.patch -o "$RUNNER_TEMP/exit.patch"
+          echo "c080980752aa959caf2b9ecf04e5353d1d2a4d692b7e09680c5275ff1026007e  $RUNNER_TEMP/exit.patch" | sha256sum --check
+      - name: Capture process exit at PR 3730 head
+        run: |
+          git restore --source=9b6beb315c901e119954b4860bc2af9968669e96 -- tools/measure
+          uname -sr
+          python3 .github/scripts/verify_sampler_exit.py baseline
+      - name: Capture process exit with contributor patch
+        run: |
+          git apply "$RUNNER_TEMP/exit.patch"
+          python3 .github/scripts/verify_sampler_exit.py patched
+          python3 -m unittest discover -s tools/measure/tests
+      - name: Capture process exit with PR 3839 and contributor patch
+        run: |
+          git restore --source=344b9b1c28bfd712b5427e1f6173312e839adfdc -- tools/measure
+          git apply "$RUNNER_TEMP/exit.patch"
+          python3 .github/scripts/verify_sampler_exit.py stacked
+          python3 -m unittest discover -s tools/measure/tests
