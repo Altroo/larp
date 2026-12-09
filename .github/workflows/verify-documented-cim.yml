@@ -1,0 +1,45 @@
+name: Verify documented Windows CIM capture
+on:
+  push:
+    branches: [ci/4049-native-cim-pid]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 58c59193a90a586eb8c1e0587958a3b018f22cb2
+          persist-credentials: false
+      - name: Capture two samples using the documented PID assignment and filter
+        shell: ${{ matrix.shell }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shellPid = $PID
+          $parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+          $target = Get-Process -Id $parent -ErrorAction Stop
+          if ($target.Id -eq $PID) { throw 'Expected a separate target process' }
+
+          $doc = Get-Content tools/measure/PAGING.md
+          $start = [array]::IndexOf($doc, '    $ProcessId = 12345 # replace with the PID of the game process')
+          $end = [array]::IndexOf($doc, '    python tools/measure/analyze_paging.py $csv')
+          if ($start -lt 0 -or $end -le $start) { throw 'CIM example missing' }
+          $script = ($doc[$start..$end] | ForEach-Object { $_.Substring(4) }) -join [Environment]::NewLine
+          $script = $script.Replace('12345 # replace', "$($target.Id) # replace").Replace('$i -lt 900', '$i -lt 2')
+          . ([scriptblock]::Create($script))
+          if ($LASTEXITCODE -ne 0) { throw 'Analyzer failed' }
+          if ($ProcessId -ne $target.Id -or $p.IDProcess -ne $target.Id -or $PID -ne $shellPid) { throw 'PID mismatch' }
+          $raw = @(Import-Csv $csv)
+          if ($raw.Count -ne 2) { throw 'Expected two CIM samples' }
+          $report = python tools/measure/analyze_paging.py $csv --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $report.samples -ne 2) { throw 'Missing analyzer output' }
+          foreach ($name in 'available_mib','committed_bytes','process_private_bytes','process_working_set_private_bytes') {
+              $m = $report.metrics.$name
+              if ($m.samples -ne 2 -or $m.min -le 0) { throw "Missing numeric readings for $name" }
+          }
+          "PowerShell $($PSVersionTable.PSVersion): shell PID $PID, selected $ProcessId ($($target.ProcessName)), matched $($p.IDProcess), two valid samples for each counter."
