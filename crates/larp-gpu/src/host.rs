@@ -1662,6 +1662,20 @@ impl<T> RetirementQueue<T> {
         self.entries.len()
     }
 
+    fn trim_capacity(&mut self) {
+        let capacity = self.entries.capacity();
+        if self.entries.is_empty() {
+            if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2 {
+                self.entries.shrink_to(RETIREMENT_QUEUE_RETAIN_LIMIT);
+            }
+        } else if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+            && self.entries.len().saturating_mul(4) <= capacity
+        {
+            self.entries
+                .shrink_to(self.entries.len().max(RETIREMENT_QUEUE_RETAIN_LIMIT));
+        }
+    }
+
     #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
@@ -1711,25 +1725,149 @@ impl<T> RetirementQueue<T> {
                 done.push(entry);
             }
         }
-        let capacity = self.entries.capacity();
-        if self.entries.is_empty() {
-            if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2 {
-                self.entries.shrink_to(RETIREMENT_QUEUE_RETAIN_LIMIT);
-            }
-        } else if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
-            && self.entries.len().saturating_mul(4) <= capacity
-        {
-            self.entries
-                .shrink_to(self.entries.len().max(RETIREMENT_QUEUE_RETAIN_LIMIT));
-        }
+        self.trim_capacity();
         done
     }
+}
+
+/// Drains a retirement queue without sorting an out-of-order batch under its
+/// mutex. Entries appended while the detached batch is sorted are merged back
+/// with the still-pending tail, and the order flag is updated for that merge.
+fn take_through_shared<T>(
+    queue: &Mutex<RetirementQueue<T>>,
+    finished: u64,
+    stamp: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    let detached = {
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.sorted {
+            return queue.take_through(finished, stamp);
+        }
+        queue.sorted = true;
+        std::mem::take(&mut queue.entries)
+    };
+
+    let mut entries = detached;
+    entries.make_contiguous().sort_unstable_by_key(&stamp);
+    let mut done = Vec::new();
+    while entries.front().is_some_and(|entry| stamp(entry) <= finished) {
+        if let Some(entry) = entries.pop_front() {
+            done.push(entry);
+        }
+    }
+
+    if !entries.is_empty() {
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.entries.is_empty() {
+            queue.entries = entries;
+            queue.sorted = true;
+        } else {
+            if queue.sorted
+                && queue
+                    .entries
+                    .back()
+                    .is_some_and(|last| stamp(last) > stamp(entries.front().expect("nonempty tail")))
+            {
+                queue.sorted = false;
+            }
+            queue.entries.extend(entries);
+        }
+        queue.trim_capacity();
+    }
+    done
 }
 
 #[cfg(test)]
 mod retirement_batch_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn out_of_order_shared_drain_preserves_the_pending_tail() {
+        let queue = Mutex::new(RetirementQueue::new());
+        {
+            let mut queue = queue.lock().unwrap();
+            for stamp in (0..10u64).rev() {
+                queue.insert_by((stamp, stamp), |entry| entry.0);
+            }
+        }
+
+        let done = take_through_shared(&queue, 4, |entry| entry.0);
+        assert_eq!(
+            done.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (0..5).collect::<Vec<_>>()
+        );
+        let queue = queue.lock().unwrap();
+        assert!(queue.sorted);
+        assert_eq!(
+            queue.entries.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (5..10).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[ignore = "release benchmark; run with --ignored --nocapture"]
+    fn benchmark_reversed_retirement_drain_lock_hold_percentiles() {
+        use std::time::{Duration, Instant};
+
+        fn percentiles(mut samples: Vec<Duration>) -> (f64, f64, f64, f64) {
+            samples.sort_unstable();
+            let at = |p: usize| {
+                samples[(samples.len() * p).div_ceil(100).saturating_sub(1)].as_secs_f64() * 1e6
+            };
+            (at(50), at(95), at(99), samples.last().unwrap().as_secs_f64() * 1e6)
+        }
+
+        fn run(count: usize, reversed: bool) -> Vec<Duration> {
+            let mut samples = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let queue = Mutex::new(RetirementQueue::new());
+                {
+                    let mut queue = queue.lock().unwrap();
+                    for index in 0..count {
+                        let stamp = if reversed {
+                            count as u64 - index as u64 - 1
+                        } else {
+                            index as u64
+                        };
+                        queue.insert_by((stamp, stamp), |entry| entry.0);
+                    }
+                }
+
+                if reversed {
+                    let entries = {
+                        let mut queue = queue.lock().unwrap();
+                        let held = Instant::now();
+                        queue.sorted = true;
+                        let entries = std::mem::take(&mut queue.entries);
+                        samples.push(held.elapsed());
+                        entries
+                    };
+                    let mut entries = entries;
+                    entries.make_contiguous().sort_unstable_by_key(|entry| entry.0);
+                    assert_eq!(entries.len(), count);
+                    std::hint::black_box(entries);
+                } else {
+                    let mut queue = queue.lock().unwrap();
+                    let held = Instant::now();
+                    let done = queue.take_through(u64::MAX, |entry| entry.0);
+                    samples.push(held.elapsed());
+                    assert_eq!(done.len(), count);
+                    std::hint::black_box(done);
+                }
+            }
+            samples
+        }
+
+        for count in [10_000, 100_000] {
+            for (order, reversed) in [("sorted", false), ("reversed", true)] {
+                let (p50, p95, p99, max) = percentiles(run(count, reversed));
+                println!(
+                    "{count} {order} drainer RETIRED lock hold (µs): p50 {p50:.3}, p95 {p95:.3}, p99 {p99:.3}, max {max:.3}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn flat_batches_account_for_capacity_and_per_stamp_container_overhead() {
@@ -2444,14 +2582,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let done = retired.take_through(finished, |entry| entry.0);
-        if !done.is_empty() {
-            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
-        }
-        done
-    };
+    let done: Vec<(u64, Retired)> = take_through_shared(&RETIRED, finished, |entry| entry.0);
+    if !done.is_empty() {
+        RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+    }
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
