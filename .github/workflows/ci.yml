@@ -1,12 +1,8 @@
-name: CI
+name: Issue 3794 converter diagnostic
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
-  pull_request:
-    branches: [main, amd-test, linux-test]
-  merge_group:
-    branches: [main]
+    branches: [ci/3794-xapu-converter]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -23,6 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: 720b885a72a754e419b79f771eb275c521b8ff00
 
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
@@ -123,6 +120,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: 720b885a72a754e419b79f771eb275c521b8ff00
+
+      - name: Verify diagnostic provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "720b885a72a754e419b79f771eb275c521b8ff00"
+          test "$(git rev-parse HEAD^)" = "e9d78d75b5bcfe7c7a34fc971dcb5a52d72afffe"
+          test "$(git rev-parse HEAD^^)" = "af5df77ee9574fa08919dda228674cb39be9b319"
+          test "$(git rev-parse HEAD:crates/larp-hle/src/modules/apu.rs)" = "79e9280fda8cbfe132dee0b54de92f1b9ce575c5"
+          test "$(git rev-parse HEAD^:crates/larp-hle/src/modules/apu.rs)" = "676fd9f6221f5c191adc34c719266c59c26e2a2a"
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
@@ -152,29 +160,55 @@ jobs:
 
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      - name: Exercise the enabled probe in the native PCM converter
+        shell: bash
+        env:
+          LARP_XAPU_PITCH_PROBE: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p larp-hle --lib pcm_converts_in_whole_outputs | tee pcm.log
+          grep -F 'pcm_converts_in_whole_outputs ... ok' pcm.log
 
       - name: Verify PR #376 Windows PSO blob scoping test
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+        run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo check --workspace --features diagnostics
+        run: cargo check --locked --workspace --features diagnostics
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test -p larp-shader --features diagnostics
+        run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo build --release -p larp
+        run: cargo build --locked --release -p larp
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Record the diagnostic executable hash
+        if: github.repository == 'Altroo/larp' && github.event_name == 'push' && github.actor == 'Altroo' && github.ref == 'refs/heads/ci/3794-xapu-converter'
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash -Algorithm SHA256 target/release/larp.exe).Hash
+          "larp.exe SHA-256 (720b885a72a7): $digest" >> $env:GITHUB_STEP_SUMMARY
+          Write-Output "larp.exe SHA-256 (720b885a72a7): $digest"
+
+      - name: Upload the fork diagnostic for issue 3794
+        if: github.repository == 'Altroo/larp' && github.event_name == 'push' && github.actor == 'Altroo' && github.ref == 'refs/heads/ci/3794-xapu-converter'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-3794-v1.3.0-720b885a72a7
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
