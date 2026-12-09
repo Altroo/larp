@@ -68,7 +68,7 @@ jobs:
             tar --zstd -xOf "$work/archive" "$release/x64/d3d12core.dll" > "$PROTONPATH/files/lib/wine/vkd3d-proton/x86_64-windows/d3d12core.dll"
             for blobs in 1 0; do
               echo "vkd3d-proton $version / LARP_PIPELINE_BLOBS=$blobs / --gpu nvidia"
-              LARP_PIPELINE_BLOBS="$blobs" bash linux/run.sh --print-env --gpu nvidia "$work/game" | tee "$work/env"
+              LARP_PRELOAD_THREADS=8 LARP_PIPELINE_BLOBS="$blobs" bash linux/run.sh --print-env --gpu nvidia "$work/game" | tee "$work/env"
               field() { sed -n "s/^$1:[[:space:]]*//p" "$work/env"; }
               test "$(field vkd3d-proton)" = "$version.0"
               test "$(field __GL_SHADER_DISK_CACHE_SIZE)" = 4026531840
@@ -86,3 +86,22 @@ jobs:
               fi
             done
           done
+          # The existing test suite sets the worker count; check the normal unset case too.
+          status=0
+          env -u LARP_PRELOAD_THREADS bash linux/run.sh --print-env --gpu nvidia "$work/game" > "$work/bare" 2>&1 || status=$?
+          test "$status" -ne 0
+          grep -F 'LARP_PRELOAD_THREADS: unbound variable' "$work/bare"
+      - name: Verify default environment with the existing PR 2245 display fix
+        run: |
+          set -eu -o pipefail
+          fix=a34969470b8f5dcd79e1e99fcf93c71fcb11b255
+          git fetch --depth=3 --no-tags https://github.com/larpcity/larp.git "$fix"
+          git diff dbba3898dbe24d74efffc0f5b26edf83743c7896 "$fix" -- linux/run.sh | git apply
+          work="$RUNNER_TEMP/probe"
+          export LARP_LINUX_CONFIG=/dev/null LARP_HOME="$work/larp" PROTONPATH="$work/proton"
+          env -u LARP_PRELOAD_THREADS bash linux/run.sh --print-env --gpu nvidia "$work/game" | tee "$work/combined"
+          field() { sed -n "s/^$1:[[:space:]]*//p" "$work/combined"; }
+          test "$(field LARP_PRELOAD_THREADS)" = "(unset)"
+          test "$(field vkd3d-proton)" = 3.2.0
+          test "$(field VKD3D_CONFIG)" = pipeline_library_app_cache,no_descriptor_heap
+          test "$(field VKD3D_SHADER_CACHE_PATH)" = 0
