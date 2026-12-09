@@ -1,0 +1,70 @@
+name: Check live Linux process thread counts
+on:
+  push:
+    branches: [ci/3839-linux-procfs]
+permissions:
+  contents: read
+jobs:
+  procfs:
+    if: github.repository == 'Altroo/larp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Compare both sampler heads against the same live Linux process
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import csv
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+
+          source = "tools/measure/sample_memory_linux.py"
+          baseline = "9b6beb315c901e119954b4860bc2af9968669e96"
+          fixed = "344b9b1c28bfd712b5427e1f6173312e839adfdc"
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              for sha in (baseline, fixed):
+                  script = subprocess.check_output(["git", "show", f"{sha}:{source}"])
+                  (root / f"{sha}.py").write_bytes(script)
+              for workers in (0, 4):
+                  done = threading.Event()
+                  threads = [threading.Thread(target=done.wait) for _ in range(workers)]
+                  for thread in threads:
+                      thread.start()
+                  try:
+                      expected = len(list(pathlib.Path("/proc/self/task").iterdir()))
+                      assert expected == 1 + workers, expected
+                      for sha in (baseline, fixed):
+                          output = root / f"{sha}-{workers}.csv"
+                          subprocess.run([
+                              sys.executable, str(root / f"{sha}.py"),
+                              "--pid", str(os.getpid()), "--output", str(output),
+                              "--duration-sec", "2", "--interval-sec", "0.2",
+                          ], check=True, timeout=10)
+                          with output.open(newline="") as stream:
+                              rows = list(csv.DictReader(stream))
+                          summary = json.loads(output.with_suffix(".summary.json").read_text())
+                          assert len(rows) >= 2 and summary["samples"] == len(rows)
+                          counts = {row["process_threads"] for row in rows}
+                          assert counts == ({""} if sha == baseline else {str(expected)}), counts
+                          for key in ("vmstat_pswpin", "vmstat_pswpout", "vmstat_pgmajfault"):
+                              values = [int(row[key]) for row in rows]
+                              assert values == sorted(values)
+                          print(f"{sha[:8]}: kernel={expected}, CSV={counts!r}, rows={len(rows)}", flush=True)
+                  finally:
+                      done.set()
+                      for thread in threads:
+                          thread.join()
+          PY
+      - name: Run sampler unit tests
+        run: python3 -m unittest discover -s tools/measure/tests -p test_sample_memory_linux.py -v
