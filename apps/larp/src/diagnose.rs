@@ -560,6 +560,11 @@ fn analyze(loaded: &Loaded) -> Report {
 }
 
 fn parse_line(full: &str, message: &str, parsed: &mut Parsed) {
+    // The startup advisor quotes possible future errors, including DXGI codes.
+    // Its bracketed label is translated in the Spanish and Russian catalogs.
+    if ["[advisor]", "[asesor]", "[советник]"].iter().any(|tag| message.starts_with(tag)) {
+        return;
+    }
     let low = message.to_ascii_lowercase();
     let whole = full.to_ascii_lowercase();
 
@@ -2379,6 +2384,24 @@ mod tests {
             "{:?}",
             cause_ids(&other)
         );
+    }
+
+    #[test]
+    fn startup_advice_cannot_add_a_device_removal_to_a_breakpoint() {
+        for tag in ["[advisor]", "[asesor]", "[советник]"] {
+            let advice = format!("{tag} NVIDIA 512 MiB (0x887A0005 Device Lost).");
+            let report = analyze(&loaded(&[
+                ("logs/play.log", &advice),
+                ("data/7952987A/crashes.log", &crash("0x80000003", "0x1ce6e13")),
+            ]));
+            assert_eq!(cause_ids(&report), ["truncated-rpf"], "{tag}");
+
+            let report = analyze(&loaded(&[
+                ("logs/play.log", &advice),
+                ("data/7952987A/crashes.log", &crash("0x887A0005", "0x1234")),
+            ]));
+            assert_eq!(cause_ids(&report), ["device-removed"], "{tag}");
+        }
     }
 
     #[test]
