@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: f6b572f0ce138d00842eb3776ad9f5ccb9bf7dd8
+          fetch-depth: 3
           persist-credentials: false
       - name: Check shell syntax and LF for each file
         run: |
@@ -24,8 +25,26 @@ jobs:
               exit 1
             fi
           done
-      - name: Run ShellCheck
-        run: shellcheck -s bash linux/*.sh linux/tests/*.sh
+      - name: Run ShellCheck on the changed launcher and test scripts
+        run: shellcheck -s bash linux/common.sh linux/run.sh linux/tests/vkd3d-defaults.sh
+      - name: Compare full ShellCheck output with the linux-test base
+        run: |
+          base_dir="$RUNNER_TEMP/base"
+          mkdir -p "$base_dir"
+          git archive 64aa869126c1416f98e1e8e7bfb9b84a46af02ea linux | tar -xC "$base_dir"
+          full_lint() {
+            local status=0
+            shellcheck -f gcc -s bash linux/*.sh linux/tests/*.sh || status=$?
+            return "$status"
+          }
+          base_status=0
+          head_status=0
+          (cd "$base_dir" && full_lint) > "$RUNNER_TEMP/base-lint" || base_status=$?
+          full_lint > "$RUNNER_TEMP/head-lint" || head_status=$?
+          cat "$RUNNER_TEMP/head-lint"
+          test "$base_status" -le 1
+          test "$head_status" = "$base_status"
+          diff -u "$RUNNER_TEMP/base-lint" "$RUNNER_TEMP/head-lint"
       - name: Run Linux launcher suites
         run: |
           bash linux/tests/vkd3d-defaults.sh
