@@ -714,26 +714,27 @@ fn trim_copy_runs_scratch(
     }
 }
 
+thread_local! {
+    static COPY_RUNS_SCRATCH: std::cell::RefCell<(
+        Vec<(usize, u64, u64, u32)>,
+        Vec<u8>,
+        Spans,
+        FastMap<usize, GenSpans>,
+        usize,
+        Vec<u64>,
+        u32,
+    )> = std::cell::RefCell::new((
+        Vec::new(),
+        Vec::new(),
+        Spans::default(),
+        FastMap::default(),
+        0,
+        Vec::new(),
+        0,
+    ));
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
-    thread_local! {
-        static COPY_RUNS_SCRATCH: std::cell::RefCell<(
-            Vec<(usize, u64, u64, u32)>,
-            Vec<u8>,
-            Spans,
-            FastMap<usize, GenSpans>,
-            usize,
-            Vec<u64>,
-            u32,
-        )> = std::cell::RefCell::new((
-            Vec::new(),
-            Vec::new(),
-            Spans::default(),
-            FastMap::default(),
-            0,
-            Vec::new(),
-            0,
-        ));
-    }
     COPY_RUNS_SCRATCH.with(|cell| {
         let (
             items, state, cluster_spans, run_map, retained_spans, scratch, gen_ctr,
@@ -1093,6 +1094,32 @@ mod copy_runs_tests {
             bytes_before - bytes_after, span_entries_before, span_entries_after
         );
         assert_eq!(span_entries_before, 20_000);
+    }
+
+    #[test]
+    fn sustained_large_batches_bound_spans_from_old_destinations() {
+        const DESTINATIONS: usize = 2048;
+        const COPIES: usize = DESTINATIONS * 2;
+        let mut peak_retained = 0;
+        for batch in 0..32 {
+            // Both writes survive, but the second overlaps the first for each
+            // destination. Each new batch uses a different set of buffers.
+            let runs = copy_runs_core(COPIES, |i| {
+                let to = batch * DESTINATIONS + i % DESTINATIONS;
+                let at = if i < DESTINATIONS { 0 } else { 4 };
+                (to, at, 8)
+            });
+            assert_eq!(runs.len(), 2);
+            assert!(runs[0].iter().copied().eq(0..DESTINATIONS));
+            assert!(runs[1].iter().copied().eq(DESTINATIONS..COPIES));
+            COPY_RUNS_SCRATCH.with(|cell| {
+                let (_, _, _, map, retained, _, _) = &*cell.borrow();
+                let actual: usize = map.values().map(|entry| entry.spans.0.len()).sum();
+                assert_eq!(actual, *retained);
+                peak_retained = peak_retained.max(actual);
+            });
+        }
+        assert!(peak_retained <= COPIES, "retained {peak_retained} spans between batches");
     }
 
     #[test]
