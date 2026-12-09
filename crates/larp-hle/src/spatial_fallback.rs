@@ -6,9 +6,8 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return (zero overhead and zero behavior change on working
-//! setups).
+//! Fast path: calls the original initializer untouched. A success ends any
+//! previous warning streak without probing the endpoint.
 //!
 //! Failure path (`ret == 0`):
 //! 1. Probes the failed `IMMDevice` and reports changes or periodic counts,
@@ -188,6 +187,8 @@ unsafe extern "system" fn hook_spatial_init(
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    #[cfg(windows)]
+    let ret = win_probe::DEFAULT_WARNINGS.finish_init(ret);
     if ret & 0xFF != 0 {
         return ret;
     }
@@ -199,7 +200,7 @@ unsafe extern "system" fn hook_spatial_init(
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_recovery(recovered),
+            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_init(recovered),
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
@@ -260,7 +261,7 @@ impl SpatialStep {
 mod win_probe {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -315,13 +316,14 @@ mod win_probe {
     }
 
     #[derive(Default)]
-    pub(super) struct FailureWarnings(Mutex<Option<LastWarning>>);
+    pub(super) struct FailureWarnings(OnceLock<Mutex<Option<LastWarning>>>);
 
-    pub(super) static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(Mutex::new(None));
+    pub(super) static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(OnceLock::new());
 
     impl FailureWarnings {
         fn count(&self, probe: &DeviceProbe, now: Instant) -> Option<u32> {
-            let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            let state = self.0.get_or_init(Mutex::default);
+            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(last) = state.as_mut()
                 && last.probe == *probe
             {
@@ -340,9 +342,11 @@ mod win_probe {
             Some(1)
         }
 
-        pub(super) fn finish_recovery(&self, result: u32) -> u32 {
-            if result & 0xFF != 0 {
-                self.0.lock().unwrap_or_else(|err| err.into_inner()).take();
+        pub(super) fn finish_init(&self, result: u32) -> u32 {
+            if result & 0xFF != 0
+                && let Some(state) = self.0.get()
+            {
+                state.lock().unwrap_or_else(|err| err.into_inner()).take();
             }
             result
         }
@@ -644,10 +648,17 @@ mod win_probe {
                 format_tag: 3,
             });
             assert_eq!(warnings.count(&probe, later), Some(1));
-            assert_eq!(warnings.finish_recovery(0x100), 0x100);
+            assert_eq!(warnings.finish_init(0x100), 0x100);
             assert_eq!(warnings.count(&probe, later), None);
-            assert_eq!(warnings.finish_recovery(0x101), 0x101);
+            assert_eq!(warnings.finish_init(0x101), 0x101);
             assert_eq!(warnings.count(&probe, later), Some(1));
+        }
+
+        #[test]
+        fn successful_default_init_does_not_create_warning_state() {
+            let warnings = FailureWarnings::default();
+            assert_eq!(warnings.finish_init(1), 1);
+            assert!(warnings.0.get().is_none());
         }
     }
 }
