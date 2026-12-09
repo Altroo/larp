@@ -1,0 +1,109 @@
+name: RTX 3060 local-shadow comparison
+
+on:
+  push:
+    branches: [ci/4693-linux-local-shadow]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: efd8157c269eb5c8f051a1e2dae8dd2f25c197ad
+      PATCH: 3e7e7017975f3d4526662571198359f8146682d6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the two source trees
+        run: |
+          set -euo pipefail
+          git -C source worktree add --detach ../control "$BASE"
+          git -C source worktree add --detach ../classifier "$PATCH"
+          test "$(git -C classifier rev-parse HEAD^^)" = "$BASE"
+          git -C source diff --exit-code "$BASE" "$PATCH" -- . \
+            ':(exclude)crates/larp-shader/src/emit/by_hash/whole.rs' \
+            ':(exclude)crates/larp-shader/tests/tiled_shadows.rs'
+          git -C source diff --check "$BASE" "$PATCH"
+
+      - name: Use the same Rust compiler for both builds
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 -Vv
+
+      - name: Run the classifier tests and PR checks
+        working-directory: classifier
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 test --locked -p larp-shader --test tiled_shadows
+          cargo +1.100.1 test --locked --workspace
+          cargo +1.100.1 test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+          cargo +1.100.1 check --locked --workspace --features diagnostics
+          cargo +1.100.1 test --locked -p larp-shader --features diagnostics
+
+      - name: Build and smoke-test both release executables
+        run: |
+          set -euo pipefail
+          for variant in control classifier; do
+            (
+              cd "$variant"
+              git diff --exit-code HEAD
+              cargo +1.100.1 build --locked --release -p larp
+              ./target/release/larp.exe --version
+              grep -aFq "$(git rev-parse --short=12 HEAD)" target/release/larp.exe
+            )
+            mkdir -p "package/$variant"
+            cp "$variant/target/release/larp.exe" "package/$variant/larp.exe"
+          done
+
+      - name: Record provenance and comparison instructions
+        run: |
+          set -euo pipefail
+          cp classifier/LICENSE package/
+          mkdir -p package/licenses/d3d12ma package/licenses/nis
+          cp classifier/crates/larp-gpu/d3d12ma/{LICENSE,NOTICES}.txt package/licenses/d3d12ma/
+          cp classifier/crates/larp-gpu/src/nis/LICENSE.txt package/licenses/nis/
+          cd package
+          sha256sum control/larp.exe classifier/larp.exe > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          if cmp -s control/larp.exe classifier/larp.exe; then exit 1; fi
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          cat > README.txt <<'TEXT'
+          Community test build for larpcity/larp issue 4693, Linux/Proton.
+          Both executables use the v1.3.1-linux-rc.1 source and the same Windows runner and Rust compiler.
+          Control source: https://github.com/larpcity/larp/tree/efd8157c269eb5c8f051a1e2dae8dd2f25c197ad
+          Classifier source: https://github.com/Altroo/larp/tree/3e7e7017975f3d4526662571198359f8146682d6
+          The classifier build adds the one WaveWide rule and its test from upstream PR 3854.
+          Both use the shaders and libraries already supplied in your installed Linux release.
+
+          Use the v1.3.1-linux-rc.1 release installation. Verify the archive contents with
+          sha256sum -c SHA256SUMS.txt from this extracted artifact directory.
+          With LARP closed, keep a backup of your original Larp/bin/larp.exe.
+          Copy control/larp.exe to Larp/bin/larp.exe. Use the same launcher as usual.
+          Set rt_local_shadows=medium, fully restart, visit the porch, then repeat once on a warm
+          launch. Save a screenshot and copy the warm play.log before launching again. The Linux
+          launcher overwrites it on each start. The default is ~/.local/share/larp/play.log
+          (or the configured LARP_LINUX_LOG). Check the build line for efd8157c269e.
+          Close LARP, put classifier/larp.exe in the same place, and repeat both launches with
+          the same Medium setting, lighting and cache. Save the second screenshot and log.
+          Check the classifier log for 3e7e7017975f. If the hash differs, run linux/run.sh --print-env with
+          your usual game argument and check LARP_EXE_WIN for the selected executable.
+          Restore the original larp.exe after the comparison. Low remains the known workaround.
+          TEXT
+
+      - name: Upload the matched pair
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-4693-linux-rc1-control-and-classifier
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
