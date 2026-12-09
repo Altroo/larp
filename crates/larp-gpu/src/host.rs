@@ -1644,14 +1644,16 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 /// releasing `SUBMIT_WINDOW`; an out-of-order append marks the queue for one
 /// sort at the next drain.
 struct RetirementQueue<T> {
-    entries: Vec<T>,
+    entries: std::collections::VecDeque<T>,
     sorted: bool,
 }
+
+const RETIREMENT_QUEUE_RETAIN_LIMIT: usize = 4_096;
 
 impl<T> RetirementQueue<T> {
     const fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: std::collections::VecDeque::new(),
             sorted: true,
         }
     }
@@ -1663,15 +1665,16 @@ impl<T> RetirementQueue<T> {
     #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.sorted = true;
     }
 
     fn insert_by(&mut self, entry: T, stamp: impl Fn(&T) -> u64) {
         let at = stamp(&entry);
-        if self.sorted && self.entries.last().is_some_and(|old| stamp(old) > at) {
+        if self.sorted && self.entries.back().is_some_and(|old| stamp(old) > at) {
             self.sorted = false;
         }
-        self.entries.push(entry);
+        self.entries.push_back(entry);
     }
 
     fn extend_batch_at(
@@ -1680,25 +1683,46 @@ impl<T> RetirementQueue<T> {
         batch: impl IntoIterator<Item = T>,
         stamp: impl Fn(&T) -> u64,
     ) {
-        if self.sorted && self.entries.last().is_some_and(|old| stamp(old) > at) {
+        if self.sorted && self.entries.back().is_some_and(|old| stamp(old) > at) {
             self.sorted = false;
         }
         for entry in batch {
             debug_assert_eq!(stamp(&entry), at);
-            self.entries.push(entry);
+            self.entries.push_back(entry);
         }
     }
 
-    /// Moves the completed prefix out so the caller drops it after unlocking.
+    /// Moves the completed prefix out without shifting the pending tail. Large
+    /// transient allocations are released when idle and trimmed when sparse.
     fn take_through(&mut self, finished: u64, stamp: impl Fn(&T) -> u64) -> Vec<T> {
         if !self.sorted {
-            self.entries.sort_unstable_by_key(|entry| stamp(entry));
+            self.entries
+                .make_contiguous()
+                .sort_unstable_by_key(|entry| stamp(entry));
             self.sorted = true;
         }
-        let end = self
+        let mut done = Vec::new();
+        while self
             .entries
-            .partition_point(|entry| stamp(entry) <= finished);
-        self.entries.drain(..end).collect()
+            .front()
+            .is_some_and(|entry| stamp(entry) <= finished)
+        {
+            if let Some(entry) = self.entries.pop_front() {
+                done.push(entry);
+            }
+        }
+        let capacity = self.entries.capacity();
+        if self.entries.is_empty() {
+            if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2 {
+                self.entries.shrink_to(RETIREMENT_QUEUE_RETAIN_LIMIT);
+            }
+        } else if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+            && self.entries.len().saturating_mul(4) <= capacity
+        {
+            self.entries
+                .shrink_to(self.entries.len().max(RETIREMENT_QUEUE_RETAIN_LIMIT));
+        }
+        done
     }
 }
 
@@ -1793,7 +1817,10 @@ mod retirement_batch_tests {
             entries.take_through(3, |entry| entry.0),
             [(3, 'b'), (3, 'f')]
         );
-        assert_eq!(entries.entries, [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]);
+        assert_eq!(
+            entries.entries.iter().copied().collect::<Vec<_>>(),
+            [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
         assert!(entries.sorted);
         assert!(entries.take_through(4, |entry| entry.0).is_empty());
         assert_eq!(
@@ -1801,6 +1828,29 @@ mod retirement_batch_tests {
             [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
         );
         assert!(entries.entries.is_empty());
+        assert!(entries.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT);
+    }
+
+    #[test]
+    fn partial_drains_keep_tail_and_trim_a_transient_high_water_allocation() {
+        const COUNT: usize = 100_000;
+        let mut entries = RetirementQueue::new();
+        for stamp in 0..COUNT as u64 {
+            entries.insert_by((stamp, stamp), |entry| entry.0);
+        }
+        assert!(entries.entries.capacity() >= COUNT);
+
+        assert_eq!(entries.take_through(89_999, |entry| entry.0).len(), 90_000);
+        assert_eq!(entries.len(), 10_000);
+        assert_eq!(entries.entries.front().map(|entry| entry.0), Some(90_000));
+        assert!(entries.entries.capacity() <= entries.len() * 2);
+
+        assert_eq!(
+            entries.take_through(u64::MAX, |entry| entry.0).len(),
+            10_000
+        );
+        assert!(entries.entries.is_empty());
+        assert!(entries.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT);
     }
 
     #[test]
@@ -1856,8 +1906,9 @@ mod retirement_batch_tests {
             for &stamp in stamps {
                 queue.insert_by((stamp, T::default()), |entry| entry.0);
             }
-            let queue_bytes = queue.entries.capacity() * std::mem::size_of::<(u64, T)>();
+            let queue_peak_bytes = queue.entries.capacity() * std::mem::size_of::<(u64, T)>();
             assert_eq!(queue.take_through(u64::MAX, |entry| entry.0).len(), count);
+            let queue_idle_bytes = queue.entries.capacity() * std::mem::size_of::<(u64, T)>();
             let queue_time = started.elapsed();
 
             let started = std::time::Instant::now();
@@ -1874,7 +1925,7 @@ mod retirement_batch_tests {
             let grouped_time = started.elapsed();
 
             println!(
-                "{count} {order} {:?}: append+drain {:?}, {queue_bytes} B capacity; previous BTreeMap<Vec<_>> insert+drain {:?}, {grouped_bytes} B known storage (tree-node allocator overhead excluded)",
+                "{count} {order} {:?}: append+drain {:?}, peak {queue_peak_bytes} B / idle {queue_idle_bytes} B capacity; previous BTreeMap<Vec<_>> insert+drain {:?}, {grouped_bytes} B known storage (tree-node allocator overhead excluded)",
                 std::any::type_name::<T>(),
                 queue_time,
                 grouped_time
@@ -1889,6 +1940,74 @@ mod retirement_batch_tests {
                 compare::<ReleasePayload>(count, order, stamps);
             }
         }
+
+        fn compare_partial_drains<T: Default>(count: usize, batch: usize) {
+            let queue = std::sync::Mutex::new(RetirementQueue::new());
+            let grouped = std::sync::Mutex::new(BTreeMap::<u64, Vec<T>>::new());
+            for stamp in 0..count as u64 {
+                queue
+                    .lock()
+                    .unwrap()
+                    .insert_by((stamp, T::default()), |entry| entry.0);
+                grouped
+                    .lock()
+                    .unwrap()
+                    .entry(stamp)
+                    .or_default()
+                    .push(T::default());
+            }
+
+            let mut queue_total = std::time::Duration::ZERO;
+            let mut queue_max = std::time::Duration::ZERO;
+            let started = std::time::Instant::now();
+            let mut finished = 0;
+            while finished < count as u64 {
+                let through = (finished + batch as u64 - 1).min(count as u64 - 1);
+                let held = std::time::Instant::now();
+                let done = queue
+                    .lock()
+                    .unwrap()
+                    .take_through(through, |entry| entry.0);
+                let lock_held = held.elapsed();
+                queue_total += lock_held;
+                queue_max = queue_max.max(lock_held);
+                finished = through + 1;
+                drop(done);
+            }
+            let queue_wall = started.elapsed();
+            let queue_idle_bytes = queue.lock().unwrap().entries.capacity()
+                * std::mem::size_of::<(u64, T)>();
+
+            let mut grouped_total = std::time::Duration::ZERO;
+            let mut grouped_max = std::time::Duration::ZERO;
+            let started = std::time::Instant::now();
+            let mut finished = 0;
+            while finished < count as u64 {
+                let through = (finished + batch as u64 - 1).min(count as u64 - 1);
+                let held = std::time::Instant::now();
+                let done = {
+                    let mut grouped = grouped.lock().unwrap();
+                    let old = std::mem::take(&mut *grouped);
+                    let (done, pending): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                        old.into_iter().partition(|(stamp, _)| *stamp <= through);
+                    *grouped = pending;
+                    done
+                };
+                let lock_held = held.elapsed();
+                grouped_total += lock_held;
+                grouped_max = grouped_max.max(lock_held);
+                finished = through + 1;
+                drop(done);
+            }
+            let grouped_wall = started.elapsed();
+            assert!(grouped.lock().unwrap().is_empty());
+            println!(
+                "{count} entries, repeated {batch}-entry prefixes: VecDeque drain lock-held total {:?}, max {:?}, post-drain capacity {queue_idle_bytes} B, wall {:?}; previous BTreeMap partition lock-held total {:?}, max {:?}, wall {:?}",
+                queue_total, queue_max, queue_wall, grouped_total, grouped_max, grouped_wall
+            );
+        }
+
+        compare_partial_drains::<RetiredPayload>(20_000, 128);
     }
 
     #[test]
