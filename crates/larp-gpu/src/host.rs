@@ -1649,6 +1649,294 @@ struct RetirementQueue<T> {
 }
 
 const RETIREMENT_QUEUE_RETAIN_LIMIT: usize = 4_096;
+const RETIREMENT_INLINE_DRAIN_LIMIT: usize = 256;
+
+struct DrainState {
+    lock: Mutex<()>,
+    detached: std::sync::atomic::AtomicUsize,
+}
+
+impl DrainState {
+    const fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            detached: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn detached(&self) -> usize {
+        self.detached.load(Ordering::SeqCst)
+    }
+
+    fn take_through<T>(
+        &self,
+        queue: &Mutex<RetirementQueue<T>>,
+        queued: Option<&std::sync::atomic::AtomicUsize>,
+        finished: u64,
+        stamp: impl Fn(&T) -> u64,
+    ) -> Vec<T> {
+        let mut locker = DirectLocker;
+        self.take_through_with(queue, queued, finished, stamp, &mut locker)
+    }
+
+    /// Drains completed entries up to `finished`, serializing concurrent drainers
+    /// while moving sorting, large-batch draining, and buffer trimming outside
+    /// `queue`'s mutex. Concurrent appends during an off-lock phase are merged
+    /// in FIFO order with `sorted` updated accurately.
+    fn take_through_with<T, L: QueueLocker>(
+        &self,
+        queue: &Mutex<RetirementQueue<T>>,
+        queued: Option<&std::sync::atomic::AtomicUsize>,
+        finished: u64,
+        stamp: impl Fn(&T) -> u64,
+        locker: &mut L,
+    ) -> Vec<T> {
+        let _drain_guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        enum LockAction<T> {
+            Done(Vec<T>),
+            DoneDeque(std::collections::VecDeque<T>),
+            Detach {
+                entries: std::collections::VecDeque<T>,
+                was_sorted: bool,
+                known_end: Option<usize>,
+                detached_len: usize,
+            },
+        }
+
+        let action = locker.with_lock(queue, |q| {
+            if q.entries.is_empty() {
+                return LockAction::Done(Vec::new());
+            }
+            if q.sorted {
+                if q.entries.front().is_some_and(|first| stamp(first) > finished) {
+                    return LockAction::Done(Vec::new());
+                }
+                let len = q.entries.len();
+                if q.entries.back().is_some_and(|last| stamp(last) <= finished) {
+                    if len <= RETIREMENT_INLINE_DRAIN_LIMIT
+                        && q.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+                    {
+                        let mut done = Vec::with_capacity(len);
+                        done.extend(q.entries.drain(..));
+                        if let Some(queued) = queued {
+                            queued.fetch_sub(len, Ordering::SeqCst);
+                        }
+                        return LockAction::Done(done);
+                    }
+                    let detached = std::mem::take(&mut q.entries);
+                    if let Some(queued) = queued {
+                        queued.fetch_sub(len, Ordering::SeqCst);
+                    }
+                    return LockAction::DoneDeque(detached);
+                }
+                if q.entries
+                    .get(RETIREMENT_INLINE_DRAIN_LIMIT)
+                    .is_some_and(|entry| stamp(entry) <= finished)
+                {
+                    let detached = std::mem::take(&mut q.entries);
+                    self.detached.fetch_add(len, Ordering::SeqCst);
+                    return LockAction::Detach {
+                        entries: detached,
+                        was_sorted: true,
+                        known_end: None,
+                        detached_len: len,
+                    };
+                }
+                let end = sorted_prefix_len(&q.entries, finished, &stamp);
+                if end == 0 {
+                    return LockAction::Done(Vec::new());
+                }
+                let remaining = len - end;
+                if end <= RETIREMENT_INLINE_DRAIN_LIMIT
+                    && !(needs_trim(&q.entries, remaining)
+                        && remaining > RETIREMENT_INLINE_DRAIN_LIMIT)
+                {
+                    let mut done = Vec::with_capacity(end);
+                    done.extend(q.entries.drain(..end));
+                    trim_vecdeque(&mut q.entries);
+                    if let Some(queued) = queued {
+                        queued.fetch_sub(end, Ordering::SeqCst);
+                    }
+                    return LockAction::Done(done);
+                }
+                let detached = std::mem::take(&mut q.entries);
+                self.detached.fetch_add(len, Ordering::SeqCst);
+                return LockAction::Detach {
+                    entries: detached,
+                    was_sorted: true,
+                    known_end: Some(end),
+                    detached_len: len,
+                };
+            }
+            let len = q.entries.len();
+            q.sorted = true;
+            let detached = std::mem::take(&mut q.entries);
+            self.detached.fetch_add(len, Ordering::SeqCst);
+            LockAction::Detach {
+                entries: detached,
+                was_sorted: false,
+                known_end: None,
+                detached_len: len,
+            }
+        });
+
+        let (mut entries, was_sorted, known_end, detached_len) = match action {
+            LockAction::Done(done) => return done,
+            LockAction::DoneDeque(detached) => return Vec::from(detached),
+            LockAction::Detach {
+                entries,
+                was_sorted,
+                known_end,
+                detached_len,
+            } => (entries, was_sorted, known_end, detached_len),
+        };
+
+        struct DetachedGuard<'a> {
+            detached: &'a std::sync::atomic::AtomicUsize,
+            count: usize,
+        }
+        impl Drop for DetachedGuard<'_> {
+            fn drop(&mut self) {
+                if self.count != 0 {
+                    self.detached.fetch_sub(self.count, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut detached_guard = DetachedGuard {
+            detached: &self.detached,
+            count: detached_len,
+        };
+
+        if !was_sorted {
+            entries.make_contiguous().sort_by_key(&stamp);
+        }
+        let end = known_end.unwrap_or_else(|| sorted_prefix_len(&entries, finished, &stamp));
+        let done = if end == 0 {
+            Vec::new()
+        } else if end == entries.len() {
+            Vec::from(std::mem::take(&mut entries))
+        } else {
+            let mut done = Vec::with_capacity(end);
+            done.extend(entries.drain(..end));
+            trim_vecdeque(&mut entries);
+            done
+        };
+
+        if entries.is_empty() {
+            if let Some(queued) = queued
+                && !done.is_empty()
+            {
+                queued.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+            self.detached.fetch_sub(detached_guard.count, Ordering::SeqCst);
+            detached_guard.count = 0;
+            return done;
+        }
+
+        locker.with_lock(queue, |q| {
+            if q.entries.is_empty() {
+                q.entries = entries;
+                q.sorted = true;
+            } else {
+                let combined_sorted = q.sorted
+                    && match (entries.back(), q.entries.front()) {
+                        (Some(last), Some(first)) => stamp(last) <= stamp(first),
+                        _ => true,
+                    };
+                if entries.len() >= q.entries.len() {
+                    let newer = std::mem::replace(&mut q.entries, entries);
+                    q.entries.extend(newer);
+                } else {
+                    for item in entries.into_iter().rev() {
+                        q.entries.push_front(item);
+                    }
+                }
+                q.sorted = combined_sorted;
+                trim_vecdeque(&mut q.entries);
+            }
+            self.detached.fetch_sub(detached_guard.count, Ordering::SeqCst);
+            detached_guard.count = 0;
+            if let Some(queued) = queued
+                && !done.is_empty()
+            {
+                queued.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+        });
+        done
+    }
+}
+
+static RETIRED_DRAIN: DrainState = DrainState::new();
+static RETIRED_RELEASE_DRAIN: DrainState = DrainState::new();
+
+trait QueueLocker {
+    fn with_lock<T, R>(&mut self, mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R;
+}
+
+struct DirectLocker;
+
+impl QueueLocker for DirectLocker {
+    fn with_lock<T, R>(&mut self, mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TimedLocker {
+    wait_ns: u64,
+    hold_ns: u64,
+}
+
+#[cfg(test)]
+impl QueueLocker for TimedLocker {
+    fn with_lock<T, R>(&mut self, mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
+        let wait_start = std::time::Instant::now();
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_ns += wait_start.elapsed().as_nanos() as u64;
+        let hold_start = std::time::Instant::now();
+        let out = f(&mut guard);
+        self.hold_ns += hold_start.elapsed().as_nanos() as u64;
+        drop(guard);
+        out
+    }
+}
+
+fn needs_trim<T>(entries: &std::collections::VecDeque<T>, remaining: usize) -> bool {
+    entries.capacity() > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+        && (remaining == 0 || remaining.saturating_mul(4) <= entries.capacity())
+}
+
+fn trim_vecdeque<T>(entries: &mut std::collections::VecDeque<T>) {
+    let capacity = entries.capacity();
+    if capacity <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2 {
+        return;
+    }
+    if entries.is_empty() {
+        entries.shrink_to(RETIREMENT_QUEUE_RETAIN_LIMIT);
+    } else if entries.len().saturating_mul(4) <= capacity {
+        let target = entries
+            .len()
+            .saturating_add(entries.len() / 4)
+            .max(RETIREMENT_QUEUE_RETAIN_LIMIT);
+        entries.shrink_to(target);
+    }
+}
+
+fn sorted_prefix_len<T>(
+    entries: &std::collections::VecDeque<T>,
+    finished: u64,
+    stamp: impl Fn(&T) -> u64,
+) -> usize {
+    let (front, back) = entries.as_slices();
+    let front_ready = front.partition_point(|entry| stamp(entry) <= finished);
+    if front_ready < front.len() || back.is_empty() {
+        front_ready
+    } else {
+        front.len() + back.partition_point(|entry| stamp(entry) <= finished)
+    }
+}
 
 impl<T> RetirementQueue<T> {
     const fn new() -> Self {
@@ -1660,20 +1948,6 @@ impl<T> RetirementQueue<T> {
 
     fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    fn trim_capacity(&mut self) {
-        let capacity = self.entries.capacity();
-        if self.entries.is_empty() {
-            if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2 {
-                self.entries.shrink_to(RETIREMENT_QUEUE_RETAIN_LIMIT);
-            }
-        } else if capacity > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
-            && self.entries.len().saturating_mul(4) <= capacity
-        {
-            self.entries
-                .shrink_to(self.entries.len().max(RETIREMENT_QUEUE_RETAIN_LIMIT));
-        }
     }
 
     #[cfg(test)]
@@ -1697,10 +1971,16 @@ impl<T> RetirementQueue<T> {
         batch: impl IntoIterator<Item = T>,
         stamp: impl Fn(&T) -> u64,
     ) {
+        let mut iter = batch.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        debug_assert_eq!(stamp(&first), at);
         if self.sorted && self.entries.back().is_some_and(|old| stamp(old) > at) {
             self.sorted = false;
         }
-        for entry in batch {
+        self.entries.push_back(first);
+        for entry in iter {
             debug_assert_eq!(stamp(&entry), at);
             self.entries.push_back(entry);
         }
@@ -1708,73 +1988,25 @@ impl<T> RetirementQueue<T> {
 
     /// Moves the completed prefix out without shifting the pending tail. Large
     /// transient allocations are released when idle and trimmed when sparse.
+    #[cfg(test)]
     fn take_through(&mut self, finished: u64, stamp: impl Fn(&T) -> u64) -> Vec<T> {
         if !self.sorted {
-            self.entries
-                .make_contiguous()
-                .sort_unstable_by_key(|entry| stamp(entry));
+            self.entries.make_contiguous().sort_by_key(&stamp);
             self.sorted = true;
         }
-        let mut done = Vec::new();
-        while self
-            .entries
-            .front()
-            .is_some_and(|entry| stamp(entry) <= finished)
-        {
-            if let Some(entry) = self.entries.pop_front() {
-                done.push(entry);
-            }
+        let end = sorted_prefix_len(&self.entries, finished, &stamp);
+        if end == 0 {
+            return Vec::new();
         }
-        self.trim_capacity();
+        if end == self.entries.len() && self.entries.capacity() > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+        {
+            return Vec::from(std::mem::take(&mut self.entries));
+        }
+        let mut done = Vec::with_capacity(end);
+        done.extend(self.entries.drain(..end));
+        trim_vecdeque(&mut self.entries);
         done
     }
-}
-
-/// Drains a retirement queue without sorting an out-of-order batch under its
-/// mutex. Entries appended while the detached batch is sorted are merged back
-/// with the still-pending tail, and the order flag is updated for that merge.
-fn take_through_shared<T>(
-    queue: &Mutex<RetirementQueue<T>>,
-    finished: u64,
-    stamp: impl Fn(&T) -> u64,
-) -> Vec<T> {
-    let detached = {
-        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.sorted {
-            return queue.take_through(finished, stamp);
-        }
-        queue.sorted = true;
-        std::mem::take(&mut queue.entries)
-    };
-
-    let mut entries = detached;
-    entries.make_contiguous().sort_unstable_by_key(&stamp);
-    let mut done = Vec::new();
-    while entries.front().is_some_and(|entry| stamp(entry) <= finished) {
-        if let Some(entry) = entries.pop_front() {
-            done.push(entry);
-        }
-    }
-
-    if !entries.is_empty() {
-        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.entries.is_empty() {
-            queue.entries = entries;
-            queue.sorted = true;
-        } else {
-            if queue.sorted
-                && queue
-                    .entries
-                    .back()
-                    .is_some_and(|last| stamp(last) > stamp(entries.front().expect("nonempty tail")))
-            {
-                queue.sorted = false;
-            }
-            queue.entries.extend(entries);
-        }
-        queue.trim_capacity();
-    }
-    done
 }
 
 #[cfg(test)]
@@ -1785,6 +2017,7 @@ mod retirement_batch_tests {
     #[test]
     fn out_of_order_shared_drain_preserves_the_pending_tail() {
         let queue = Mutex::new(RetirementQueue::new());
+        let drain = DrainState::new();
         {
             let mut queue = queue.lock().unwrap();
             for stamp in (0..10u64).rev() {
@@ -1792,7 +2025,7 @@ mod retirement_batch_tests {
             }
         }
 
-        let done = take_through_shared(&queue, 4, |entry| entry.0);
+        let done = drain.take_through(&queue, None, 4, |entry| entry.0);
         assert_eq!(
             done.iter().map(|entry| entry.0).collect::<Vec<_>>(),
             (0..5).collect::<Vec<_>>()
@@ -1806,9 +2039,327 @@ mod retirement_batch_tests {
     }
 
     #[test]
+    fn equal_stamp_order_is_preserved_across_large_unsorted_batches() {
+        let mut entries = Vec::with_capacity(200);
+        for seq in 0..200u64 {
+            let stamp = match seq % 4 {
+                0 => 10,
+                1 => 5,
+                2 => 10,
+                _ => 2,
+            };
+            entries.push((stamp, seq));
+        }
+
+        let mut direct = RetirementQueue::new();
+        for &item in &entries {
+            direct.insert_by(item, |entry| entry.0);
+        }
+        assert_eq!(
+            direct.take_through(5, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 2)
+                .chain(entries.iter().copied().filter(|(stamp, _)| *stamp == 5))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            direct.take_through(10, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 10)
+                .collect::<Vec<_>>()
+        );
+
+        let shared = Mutex::new(RetirementQueue::new());
+        let drain = DrainState::new();
+        {
+            let mut queue = shared.lock().unwrap();
+            for &item in &entries {
+                queue.insert_by(item, |entry| entry.0);
+            }
+        }
+        assert_eq!(
+            drain.take_through(&shared, None, 5, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 2)
+                .chain(entries.iter().copied().filter(|(stamp, _)| *stamp == 5))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            drain.take_through(&shared, None, 10, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 10)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn edge_cases_empty_single_bounds_and_alternating_ready_unready() {
+        let mut queue = RetirementQueue::new();
+        assert!(queue.take_through(u64::MAX, |entry: &(u64, u64)| entry.0).is_empty());
+        queue.extend_batch_at(10, std::iter::empty::<(u64, u64)>(), |entry| entry.0);
+        assert!(queue.sorted);
+
+        queue.insert_by((u64::MAX, 1), |entry| entry.0);
+        assert!(queue.take_through(u64::MAX - 1, |entry| entry.0).is_empty());
+        assert_eq!(queue.take_through(u64::MAX, |entry| entry.0), [(u64::MAX, 1)]);
+
+        queue.insert_by((0, 2), |entry| entry.0);
+        assert_eq!(queue.take_through(0, |entry| entry.0), [(0, 2)]);
+
+        // Alternating ready/unready out-of-order sequence
+        let shared = Mutex::new(RetirementQueue::new());
+        let drain = DrainState::new();
+        {
+            let mut q = shared.lock().unwrap();
+            for i in 0..300u64 {
+                let stamp = if i % 2 == 0 { i / 2 } else { 1_000 + i };
+                q.insert_by((stamp, i), |entry| entry.0);
+            }
+        }
+        let done = drain.take_through(&shared, None, 500, |entry| entry.0);
+        assert_eq!(done.len(), 150);
+        assert!(done.windows(2).all(|w| w[0].0 <= w[1].0));
+        let rest = drain.take_through(&shared, None, u64::MAX, |entry| entry.0);
+        assert_eq!(rest.len(), 150);
+        assert!(rest.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!(shared.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn trim_hysteresis_does_not_thrash_steady_state_bursts() {
+        let mut queue = RetirementQueue::new();
+        for stamp in 0..4_097u64 {
+            queue.insert_by((stamp, stamp), |entry| entry.0);
+        }
+        assert_eq!(queue.take_through(u64::MAX, |entry| entry.0).len(), 4_097);
+        let steady_cap = queue.entries.capacity();
+        assert!(steady_cap <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2);
+
+        for _ in 0..50 {
+            for stamp in 0..4_097u64 {
+                queue.insert_by((stamp, stamp), |entry| entry.0);
+            }
+            assert_eq!(queue.entries.capacity(), steady_cap);
+            assert_eq!(queue.take_through(u64::MAX, |entry| entry.0).len(), 4_097);
+            assert_eq!(queue.entries.capacity(), steady_cap);
+        }
+
+        // Power-of-two non-empty trim preserves headroom (len + len / 4).
+        for stamp in 0..100_000u64 {
+            queue.insert_by((stamp, stamp), |entry| entry.0);
+        }
+        assert_eq!(queue.take_through(83_615, |entry| entry.0).len(), 83_616);
+        assert_eq!(queue.len(), 16_384);
+        assert!(queue.entries.capacity() >= 16_384 + 4_096);
+        assert!(queue.entries.capacity() <= 16_384 * 2);
+        assert_eq!(queue.take_through(u64::MAX, |entry| entry.0).len(), 16_384);
+        assert!(queue.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT);
+    }
+
+    #[test]
+    fn concurrent_producer_pushes_during_off_lock_sort_preserve_order_and_items() {
+        use std::sync::{Arc, Barrier};
+
+        for out_of_order_push in [false, true] {
+            let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+            let drain = Arc::new(DrainState::new());
+            {
+                let mut q = queue.lock().unwrap();
+                for (stamp, seq) in [(10, 0), (2, 1), (8, 2), (8, 3), (12, 4)] {
+                    q.insert_by((stamp, seq), |entry| entry.0);
+                }
+            }
+
+            let paused = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let hook_fired = std::sync::atomic::AtomicBool::new(false);
+
+            let drainer = {
+                let queue = Arc::clone(&queue);
+                let drain = Arc::clone(&drain);
+                let paused = Arc::clone(&paused);
+                let resume = Arc::clone(&resume);
+                std::thread::spawn(move || {
+                    drain.take_through_with(
+                        &queue,
+                        None,
+                        5,
+                        |entry| {
+                            if entry.0 == 12 && !hook_fired.swap(true, Ordering::SeqCst) {
+                                paused.wait();
+                                resume.wait();
+                            }
+                            entry.0
+                        },
+                        &mut DirectLocker,
+                    )
+                })
+            };
+
+            paused.wait();
+            assert_eq!(drain.detached(), 5);
+            {
+                let mut q = queue.lock().unwrap();
+                if out_of_order_push {
+                    q.insert_by((15, 5), |entry| entry.0);
+                    q.insert_by((11, 6), |entry| entry.0);
+                } else {
+                    q.insert_by((12, 5), |entry| entry.0);
+                    q.insert_by((15, 6), |entry| entry.0);
+                }
+            }
+            resume.wait();
+
+            let done = drainer.join().unwrap();
+            assert_eq!(done, [(2, 1)]);
+            assert_eq!(drain.detached(), 0);
+
+            let expected = if out_of_order_push {
+                vec![(8, 2), (8, 3), (10, 0), (11, 6), (12, 4), (15, 5)]
+            } else {
+                vec![(8, 2), (8, 3), (10, 0), (12, 4), (12, 5), (15, 6)]
+            };
+            if !out_of_order_push {
+                assert!(queue.lock().unwrap().sorted);
+            }
+            let remaining = drain.take_through(&queue, None, u64::MAX, |entry| entry.0);
+            assert_eq!(remaining, expected);
+        }
+    }
+
+    #[test]
+    fn concurrent_drainers_do_not_strand_pending_tail() {
+        use std::sync::{Arc, Barrier};
+
+        let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+        let drain = Arc::new(DrainState::new());
+        {
+            let mut q = queue.lock().unwrap();
+            q.insert_by((10, 'b'), |entry| entry.0);
+            q.insert_by((3, 'a'), |entry| entry.0);
+        }
+
+        let detached = Arc::new(Barrier::new(2));
+        let release_drainer1 = Arc::new(Barrier::new(2));
+        let fired = std::sync::atomic::AtomicBool::new(false);
+
+        let d1 = {
+            let queue = Arc::clone(&queue);
+            let drain = Arc::clone(&drain);
+            let detached = Arc::clone(&detached);
+            let release = Arc::clone(&release_drainer1);
+            std::thread::spawn(move || {
+                drain.take_through_with(
+                    &queue,
+                    None,
+                    5,
+                    |entry| {
+                        if entry.0 == 10 && !fired.swap(true, Ordering::SeqCst) {
+                            detached.wait();
+                            release.wait();
+                        }
+                        entry.0
+                    },
+                    &mut DirectLocker,
+                )
+            })
+        };
+
+        detached.wait();
+        let d2 = {
+            let queue = Arc::clone(&queue);
+            let drain = Arc::clone(&drain);
+            std::thread::spawn(move || drain.take_through(&queue, None, 10, |entry| entry.0))
+        };
+
+        // Give d2 a moment to block on `drain.lock` before releasing d1.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        release_drainer1.wait();
+
+        assert_eq!(d1.join().unwrap(), [(3, 'a')]);
+        assert_eq!(d2.join().unwrap(), [(10, 'b')]);
+        assert_eq!(drain.detached(), 0);
+        assert!(queue.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn stress_concurrent_producers_and_drainers_never_drop_or_strand_items() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+
+        const PRODUCERS: usize = 4;
+        const ITEMS_PER_PRODUCER: usize = 2_000;
+        let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+        let drain = Arc::new(DrainState::new());
+        let finished = Arc::new(AtomicU64::new(0));
+        let drained_counts = Arc::new(
+            (0..PRODUCERS * ITEMS_PER_PRODUCER)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect::<Vec<_>>(),
+        );
+        let done_producers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for p in 0..PRODUCERS {
+                let queue = Arc::clone(&queue);
+                let drain = Arc::clone(&drain);
+                let finished = Arc::clone(&finished);
+                let done_producers = Arc::clone(&done_producers);
+                scope.spawn(move || {
+                    for i in 0..ITEMS_PER_PRODUCER {
+                        // Deliberately mix in out-of-order stamps across producers.
+                        let stamp = ((i ^ (p * 7 + 3)) as u64) + 1;
+                        let id = p * ITEMS_PER_PRODUCER + i;
+                        queue.lock().unwrap().insert_by((stamp, id), |e| e.0);
+                        if i % 16 == 0 {
+                            finished.fetch_max(stamp.saturating_sub(8), Ordering::SeqCst);
+                        }
+                        let _ = drain.detached();
+                    }
+                    done_producers.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            for _ in 0..2 {
+                let queue = Arc::clone(&queue);
+                let drain = Arc::clone(&drain);
+                let finished = Arc::clone(&finished);
+                let drained_counts = Arc::clone(&drained_counts);
+                let done_producers = Arc::clone(&done_producers);
+                scope.spawn(move || {
+                    while done_producers.load(Ordering::SeqCst) < PRODUCERS {
+                        let f = finished.load(Ordering::SeqCst);
+                        for (stamp, id) in drain.take_through(&queue, None, f, |e| e.0) {
+                            assert!(stamp <= f);
+                            drained_counts[id].fetch_add(1, Ordering::Relaxed);
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+            }
+        });
+
+        for (_, id) in drain.take_through(&queue, None, u64::MAX, |e| e.0) {
+            drained_counts[id].fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(queue.lock().unwrap().entries.is_empty());
+        assert_eq!(drain.detached(), 0);
+        for count in drained_counts.iter() {
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
     #[ignore = "release benchmark; run with --ignored --nocapture"]
     fn benchmark_reversed_retirement_drain_lock_hold_percentiles() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         fn percentiles(mut samples: Vec<Duration>) -> (f64, f64, f64, f64) {
             samples.sort_unstable();
@@ -1818,10 +2369,18 @@ mod retirement_batch_tests {
             (at(50), at(95), at(99), samples.last().unwrap().as_secs_f64() * 1e6)
         }
 
-        fn run(count: usize, reversed: bool) -> Vec<Duration> {
-            let mut samples = Vec::with_capacity(20);
-            for _ in 0..20 {
+        fn run(count: usize, reversed: bool, partial: bool) -> Vec<Duration> {
+            const ITERATIONS: usize = 50;
+            let mut samples = Vec::with_capacity(ITERATIONS);
+            let finished = if partial {
+                (count as u64 / 2) - 1
+            } else {
+                u64::MAX
+            };
+            let expected_done = if partial { count / 2 } else { count };
+            for _ in 0..ITERATIONS {
                 let queue = Mutex::new(RetirementQueue::new());
+                let drain = DrainState::new();
                 {
                     let mut queue = queue.lock().unwrap();
                     for index in 0..count {
@@ -1834,37 +2393,30 @@ mod retirement_batch_tests {
                     }
                 }
 
-                if reversed {
-                    let entries = {
-                        let mut queue = queue.lock().unwrap();
-                        let held = Instant::now();
-                        queue.sorted = true;
-                        let entries = std::mem::take(&mut queue.entries);
-                        samples.push(held.elapsed());
-                        entries
-                    };
-                    let mut entries = entries;
-                    entries.make_contiguous().sort_unstable_by_key(|entry| entry.0);
-                    assert_eq!(entries.len(), count);
-                    std::hint::black_box(entries);
-                } else {
-                    let mut queue = queue.lock().unwrap();
-                    let held = Instant::now();
-                    let done = queue.take_through(u64::MAX, |entry| entry.0);
-                    samples.push(held.elapsed());
-                    assert_eq!(done.len(), count);
-                    std::hint::black_box(done);
-                }
+                let mut timer = TimedLocker::default();
+                let done = drain.take_through_with(
+                    &queue,
+                    None,
+                    finished,
+                    |entry| entry.0,
+                    &mut timer,
+                );
+                assert_eq!(done.len(), expected_done);
+                std::hint::black_box(&done);
+                std::hint::black_box(&queue);
+                samples.push(Duration::from_nanos(timer.hold_ns));
             }
             samples
         }
 
         for count in [10_000, 100_000] {
-            for (order, reversed) in [("sorted", false), ("reversed", true)] {
-                let (p50, p95, p99, max) = percentiles(run(count, reversed));
-                println!(
-                    "{count} {order} drainer RETIRED lock hold (µs): p50 {p50:.3}, p95 {p95:.3}, p99 {p99:.3}, max {max:.3}"
-                );
+            for (drain_kind, partial) in [("full", false), ("half", true)] {
+                for (order, reversed) in [("sorted", false), ("reversed", true)] {
+                    let (p50, p95, p99, max) = percentiles(run(count, reversed, partial));
+                    println!(
+                        "{count} {order} {drain_kind} drainer summed RETIRED lock hold (µs): p50 {p50:.3}, p95 {p95:.3}, p99 {p99:.3}, max {max:.3}"
+                    );
+                }
             }
         }
     }
@@ -2045,7 +2597,9 @@ mod retirement_batch_tests {
                 queue.insert_by((stamp, T::default()), |entry| entry.0);
             }
             let queue_peak_bytes = queue.entries.capacity() * std::mem::size_of::<(u64, T)>();
-            assert_eq!(queue.take_through(u64::MAX, |entry| entry.0).len(), count);
+            let drained = queue.take_through(u64::MAX, |entry| entry.0);
+            assert_eq!(drained.len(), count);
+            std::hint::black_box(drained);
             let queue_idle_bytes = queue.entries.capacity() * std::mem::size_of::<(u64, T)>();
             let queue_time = started.elapsed();
 
@@ -2059,7 +2613,9 @@ mod retirement_batch_tests {
                 + grouped_capacity * std::mem::size_of::<T>();
             assert!(grouped_capacity >= count);
             assert_eq!(grouped.values().map(Vec::len).sum::<usize>(), count);
-            for _entry in grouped.into_values().flatten() {}
+            for entry in grouped.into_values().flatten() {
+                std::hint::black_box(entry);
+            }
             let grouped_time = started.elapsed();
 
             println!(
@@ -2081,6 +2637,7 @@ mod retirement_batch_tests {
 
         fn compare_partial_drains<T: Default>(count: usize, batch: usize) {
             let queue = std::sync::Mutex::new(RetirementQueue::new());
+            let drain = DrainState::new();
             let grouped = std::sync::Mutex::new(BTreeMap::<u64, Vec<T>>::new());
             for stamp in 0..count as u64 {
                 queue
@@ -2101,15 +2658,19 @@ mod retirement_batch_tests {
             let mut finished = 0;
             while finished < count as u64 {
                 let through = (finished + batch as u64 - 1).min(count as u64 - 1);
-                let held = std::time::Instant::now();
-                let done = queue
-                    .lock()
-                    .unwrap()
-                    .take_through(through, |entry| entry.0);
-                let lock_held = held.elapsed();
+                let mut timer = TimedLocker::default();
+                let done = drain.take_through_with(
+                    &queue,
+                    None,
+                    through,
+                    |entry| entry.0,
+                    &mut timer,
+                );
+                let lock_held = std::time::Duration::from_nanos(timer.hold_ns);
                 queue_total += lock_held;
                 queue_max = queue_max.max(lock_held);
                 finished = through + 1;
+                std::hint::black_box(&done);
                 drop(done);
             }
             let queue_wall = started.elapsed();
@@ -2290,21 +2851,23 @@ mod retirement_batch_tests {
                             .min()
                             .unwrap_or(0);
                         if completed_round > drained_round {
-                            let through = (completed_round * PRODUCERS - 1) as u64;
-                            let waiting = std::time::Instant::now();
-                            let mut queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-                            let waited = waiting.elapsed().as_nanos() as u64;
-                            let holding = std::time::Instant::now();
-                            let done = queue.take_through(through, |entry| entry.0);
-                            let held = holding.elapsed().as_nanos() as u64;
-                            drop(queue);
+                            let through = (completed_round - 1) as u64;
+                            let mut timer = TimedLocker::default();
+                            let done = RETIRED_DRAIN.take_through_with(
+                                &RETIRED,
+                                None,
+                                through,
+                                |entry| entry.0,
+                                &mut timer,
+                            );
+                            std::hint::black_box(&done);
                             drop(done);
                             record(
                                 &metrics.drainer_wait_ns,
                                 &metrics.drainer_hold_ns,
                                 &metrics.drainer_hold_max_ns,
-                                waited,
-                                held,
+                                timer.wait_ns,
+                                timer.hold_ns,
                             );
                             drained_round = completed_round;
                         }
@@ -2376,7 +2939,7 @@ mod retirement_batch_tests {
                             .min()
                             .unwrap_or(0);
                         if completed_round > drained_round {
-                            let through = (completed_round * PRODUCERS - 1) as u64;
+                            let through = (completed_round - 1) as u64;
                             let waiting = std::time::Instant::now();
                             let mut entries = queue.lock().unwrap();
                             let waited = waiting.elapsed().as_nanos() as u64;
@@ -2387,6 +2950,7 @@ mod retirement_batch_tests {
                             *entries = pending;
                             let held = holding.elapsed().as_nanos() as u64;
                             drop(entries);
+                            std::hint::black_box(&done);
                             drop(done);
                             record(
                                 &metrics.drainer_wait_ns,
@@ -2485,25 +3049,6 @@ mod retirement_batch_tests {
         }
     }
 
-    #[test]
-    fn descriptor_log_bytes_match_original_and_expanded_capacities() {
-        let entry_bytes = std::mem::size_of::<(u64, u32)>();
-        assert_eq!(entry_bytes, 16);
-        let ended_original = (1 << 14) * entry_bytes;
-        let ended_expanded = (1 << 16) * entry_bytes;
-        let stage_original = 4_096 * entry_bytes;
-        let stage_expanded = 65_536 * entry_bytes;
-        assert_eq!(ended_original, 262_144);
-        assert_eq!(stage_original, 65_536);
-        assert_eq!(ended_expanded - ended_original, 786_432);
-        assert_eq!(stage_expanded - stage_original, 983_040);
-        println!(
-            "current log storage: ENDED={ended_original} B, stage={stage_original} B; earlier expanded capacities would add {} B and {} B ({} B total)",
-            ended_expanded - ended_original,
-            stage_expanded - stage_original,
-            (ended_expanded - ended_original) + (stage_expanded - stage_original)
-        );
-    }
 }
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
@@ -2582,19 +3127,16 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = take_through_shared(&RETIRED, finished, |entry| entry.0);
-    if !done.is_empty() {
-        RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
-    }
+    let done = RETIRED_DRAIN.take_through(&RETIRED, Some(&RETIRED_QUEUED), finished, |entry| {
+        entry.0
+    });
     drop(done);
-    let release_done: Vec<ReleaseEntry> = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = retired.take_through(finished, |entry: &ReleaseEntry| entry.0);
-        if !ready.is_empty() {
-            RETIRED_QUEUED.fetch_sub(ready.len(), Ordering::SeqCst);
-        }
-        ready
-    };
+    let release_done = RETIRED_RELEASE_DRAIN.take_through(
+        &RETIRED_RELEASE,
+        Some(&RETIRED_QUEUED),
+        finished,
+        |entry: &ReleaseEntry| entry.0,
+    );
     if release_done.is_empty() {
         return;
     }
@@ -2682,8 +3224,14 @@ pub(crate) fn retired_waiting() -> usize {
         let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         win.pending_retired.len() + win.pending_release.len()
     };
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let retired = {
+        let queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        queue.len() + RETIRED_DRAIN.detached()
+    };
+    let release = {
+        let queue = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.len() + RETIRED_RELEASE_DRAIN.detached()
+    };
     retired + release + pending
 }
 
@@ -4962,14 +5510,6 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
-}
-
-fn dred_markers_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_D3D12_DRED")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("markers"))
-    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -13388,7 +13928,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_markers_on() {
+        if dred_on() {
             self.marker(what(), None);
         }
     }
@@ -13552,11 +14092,8 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds (only when DRED or diagnostics are enabled).
+    /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
-        if !cfg!(feature = "diagnostics") && !dred_on() {
-            return;
-        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -18033,6 +18570,80 @@ mod execute_own_retirement_tests {
 
         assert!(dropped_retired.load(Ordering::SeqCst));
         assert!(dropped_release.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn reentrant_retire_inside_retirement_callback_does_not_deadlock() {
+        let _state = StateGuard::enter(50, 49);
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let second_dropped = Arc::new(AtomicBool::new(false));
+
+        struct ReentrantDrop {
+            first: Arc<AtomicBool>,
+            second: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantDrop {
+            fn drop(&mut self) {
+                self.first.store(true, Ordering::SeqCst);
+                STARTED.store(51, Ordering::SeqCst);
+                FINISHED.store(50, Ordering::SeqCst);
+                retire(FlagOnDrop(Arc::clone(&self.second)));
+            }
+        }
+
+        retire(ReentrantDrop {
+            first: Arc::clone(&first_dropped),
+            second: Arc::clone(&second_dropped),
+        });
+        assert_eq!(retired_waiting(), 1);
+
+        bury(50);
+        assert!(first_dropped.load(Ordering::SeqCst));
+        assert!(!second_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 1);
+
+        FINISHED.store(51, Ordering::SeqCst);
+        bury(51);
+        assert!(second_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn callback_panic_leaves_queue_unpoisoned_and_counts_consistent() {
+        let _state = StateGuard::enter(60, 59);
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let third_dropped = Arc::new(AtomicBool::new(false));
+        let follow_up_dropped = Arc::new(AtomicBool::new(false));
+
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("simulated retirement callback panic");
+            }
+        }
+
+        retire(FlagOnDrop(Arc::clone(&first_dropped)));
+        retire(PanicOnDrop);
+        retire(FlagOnDrop(Arc::clone(&third_dropped)));
+        assert_eq!(retired_waiting(), 3);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            FINISHED.store(60, Ordering::SeqCst);
+            bury(60);
+        }));
+        assert!(result.is_err());
+        assert!(first_dropped.load(Ordering::SeqCst));
+        assert!(third_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+        assert!(!RETIRED.is_poisoned());
+
+        STARTED.store(61, Ordering::SeqCst);
+        retire(FlagOnDrop(Arc::clone(&follow_up_dropped)));
+        assert_eq!(retired_waiting(), 1);
+        FINISHED.store(61, Ordering::SeqCst);
+        bury(61);
+        assert!(follow_up_dropped.load(Ordering::SeqCst));
         assert_eq!(retired_waiting(), 0);
     }
 }

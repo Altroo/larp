@@ -1397,19 +1397,10 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(
-            &self.next,
-            &self.kept,
-            self.dynamic_base,
-            self.dynamic,
-            at,
-            n,
-            |given| {
-                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-                self.too_long
-                    .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            },
-        );
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        });
         for old in old {
             crate::host::retire(old);
         }
