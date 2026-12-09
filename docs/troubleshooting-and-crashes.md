@@ -90,10 +90,19 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
-### `+0x2219650` — Crashes During Boot Screens on Series S
-- **Native DLAA at `1920x1080`.** If `crashes.log` shows `rdx = rdi = 0x882000` and `r8 = rsi = 0x10000`, and `Larp\data\7952987A\settings.ini` has `upscaler_mode = native`, try `quality` or `performance`, or launch with `series-x.cmd`.
-- **Default upscaler settings.** On v1.2.4, an Arc 140V hit the same breakpoint with `upscaler_mode = default`. Both crashes had `rdx = rdi = 0x3fa` and frame `#1` at `+0x4fac413`. The cause is still unknown. [Logs from #2959](https://github.com/larpcity/larp/issues/2959#issuecomment-7501329901)
-- For other cases, attach `bin\larp.exe zip-logs` output and give the build and profile. Compare the registers and caller in `crashes.log` with the settings and the last messages in `play.log` before choosing a workaround.
+### `+0x2219650` — Crashes During Boot Screens
+
+**Series S profile with native `1920x1080` DLAA**
+
+- **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`.
+- **Fix:** If the registers match and `Larp\data\7952987A\settings.ini` has `upscaler_mode = native`, try `quality` or `performance`, or launch with `series-x.cmd`.
+
+**Intel Arc 140V with default upscaler settings**
+
+- **Registers:** `rdx = rdi = 0x3fa`, `r8 = rsi = 0x10`, with caller `#1` at `+0x4fac413`.
+- **Cause:** Unknown. Both v1.2.4 crashes used the Series S profile with `upscaler_mode = default`. [Logs from #2959](https://github.com/larpcity/larp/issues/2959#issuecomment-7501329901)
+
+If you hit this breakpoint with another signature, attach the archive from `bin\larp.exe zip-logs` and give the build and profile. It includes the registers and caller in `crashes.log` and the messages leading up to the crash in `play.log`.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
