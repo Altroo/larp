@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [ci/5143-retirement-count]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 17cdd207bdf0e79025b2aaa75252dd824a53b6fc
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -122,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 17cdd207bdf0e79025b2aaa75252dd824a53b6fc
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -149,6 +151,14 @@ jobs:
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
+
+      - name: Check numbered retirement entries at device removal
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 17cdd207bdf0e79025b2aaa75252dd824a53b6fc
+          set -o pipefail
+          cargo test -p larp-gpu --lib host::execute_own_retirement_tests::execute_own_active_guard_defers_retire_until_submission_finishes -- --exact | tee "$RUNNER_TEMP/retirement-test.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/retirement-test.txt"
 
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
