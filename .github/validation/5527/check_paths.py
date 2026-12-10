@@ -28,6 +28,12 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     game.mkdir()
     title = game / "game_scarlett_master.exe"
     title.touch()
+    decoy_log = None
+    if "[1]" in package_name:
+        decoy = folder / package_name.replace("[1]", "1")
+        (decoy / "logs").mkdir(parents=True)
+        decoy_log = decoy / "logs/play.log"
+        decoy_log.write_bytes(b"neighbor")
     selector = package / "game-dir.txt"
     if bomless:
         selector.write_bytes(str(game).encode("utf-8"))
@@ -67,6 +73,8 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     log = (package / "logs/play.log").read_bytes().splitlines()
     assert log == [b"stdout marker", b"stderr marker"], log
     assert not (package / "logs/play.log.err").exists()
+    if decoy_log:
+        assert decoy_log.read_bytes() == b"neighbor"
     print("passed: exact child arguments, settings, working directory, cache, data and log")
 
 

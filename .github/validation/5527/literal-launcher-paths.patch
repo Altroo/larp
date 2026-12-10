@@ -37,7 +37,14 @@
 -Set-Location $here
 +Set-Location -LiteralPath $here
 
-@@ -111,3 +111,3 @@
+@@ -107,7 +107,8 @@
+ Write-Host "log:  $log"
+-$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
+-    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
++# PowerShell 5.1 treats brackets in an absolute working directory as wildcards.
++$p = Start-Process -WorkingDirectory '.' -FilePath '.\bin\larp.exe' -ArgumentList $args_ -NoNewWindow -PassThru `
++    -RedirectStandardOutput 'logs\play.log' -RedirectStandardError 'logs\play.log.err'
+ $null = $p.Handle
  $p.WaitForExit()
 -Get-Content "$log.err" | Add-Content $log
 +Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log
