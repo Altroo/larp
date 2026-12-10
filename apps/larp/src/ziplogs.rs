@@ -8,15 +8,49 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+// Wine's Windows user can differ from the host account. Match the profile
+// directory itself, including mixed separators and escaped log paths.
 fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let sep = ['/', '\\'];
+    for (i, _) in input.match_indices(sep) {
+        if i < copied {
+            continue;
         }
+        // Only absolute paths. Leave ordinary asset folders like data/users/ intact.
+        if input[..i]
+            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\'))
+        {
+            continue;
+        }
+        if input[i..].starts_with("//")
+            && (input[..i].ends_with("http:") || input[..i].ends_with("https:"))
+        {
+            continue;
+        }
+        let path = input[i..].trim_start_matches(sep);
+        let Some(end) = path.find(sep) else { continue };
+        let root = &path[..end];
+        if !root.eq_ignore_ascii_case("Users") && !root.eq_ignore_ascii_case("home") {
+            continue;
+        }
+        let rest = path[end..].trim_start_matches(sep);
+        let user = rest
+            .split(['/', '\\', '"', '\r', '\n', '\t', '\0'])
+            .next()
+            .unwrap_or_default();
+        // Preserve a trailing diagnostic. A space alone can be part of the name.
+        let user = user.split_once(": ").map_or(user, |(name, _)| name);
+        if user.is_empty() || matches!(user, "." | ".." | "<user>") {
+            continue;
+        }
+        let start = input.len() - rest.len();
+        out.push_str(&input[copied..start]);
+        out.push_str("<user>");
+        copied = start + user.len();
     }
+    out.push_str(&input[copied..]);
     out
 }
 
@@ -69,8 +103,22 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
-fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
-    let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+fn create_archive(dir: &Path, stamp: u64) -> Result<(PathBuf, File)> {
+    let mut path = dir.join(format!("larp-logs-{stamp}.zip"));
+    let mut suffix = 1u64;
+    loop {
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("larp-logs-{stamp}-{suffix}.zip"));
+                suffix += 1;
+            }
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
+fn write_zip(mut f: File, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut central = Vec::new();
     let mut offset = 0u32;
 
@@ -248,8 +296,11 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
     } else {
         root.to_path_buf()
     };
-    let zip_path = out_dir.join(format!("larp-logs-{stamp}.zip"));
-    write_zip(&zip_path, &entries)?;
+    let (zip_path, file) = create_archive(&out_dir, stamp)?;
+    if let Err(error) = write_zip(file, &entries) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(error);
+    }
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
@@ -258,7 +309,8 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
         println!("No log files found yet.");
     }
     let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    println!("Logs zipped ({kb} KB): {}", zip_path.display());
+    println!("Review the archive before sharing it.");
     Ok(())
 }
 
@@ -275,7 +327,10 @@ mod encoding_tests {
         fs::create_dir_all(&logs).unwrap();
         fs::create_dir_all(&external).unwrap();
         let active = external.join("custom run.txt");
-        fs::write(&active, b"\xff\xfeO\0K\0").unwrap();
+        let log = r"/home/host-user/session Z:\home\another-user\data";
+        let utf16: Vec<u8> = [0xfeff].into_iter()
+            .chain(log.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        fs::write(&active, utf16).unwrap();
         fs::write(external.join("unrelated.log"), "other application").unwrap();
         let packaged = logs.join("play.log");
         fs::write(&packaged, "packaged").unwrap();
@@ -286,11 +341,17 @@ mod encoding_tests {
             entries
         };
         assert_eq!(collect(Some(active.as_path())), vec![
-            ("launcher/play.log".to_owned(), b"OK".to_vec()),
+            ("launcher/play.log".to_owned(), br"/home/<user>/session Z:\home\<user>\data".to_vec()),
             ("logs/play.log".to_owned(), b"packaged".to_vec()),
         ]);
         assert_eq!(collect(Some(packaged.as_path())), vec![("launcher/play.log".to_owned(), b"packaged".to_vec())]);
         assert_eq!(collect(None), vec![("logs/play.log".to_owned(), b"packaged".to_vec())]);
+        let collision = root.join("larp-logs-42.zip");
+        fs::write(&collision, "source log").unwrap();
+        let (dest, file) = super::create_archive(&root, 42).unwrap();
+        drop(file);
+        assert_ne!(dest, collision);
+        assert_eq!(fs::read_to_string(collision).unwrap(), "source log");
         fs::remove_dir_all(root).unwrap();
     }
 

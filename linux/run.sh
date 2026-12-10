@@ -150,11 +150,19 @@ export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
 
 if [[ "$ZIP_LOGS" -eq 1 ]]; then
+  log_args=()
+  log_mount=()
   if [[ -f "$LARP_LINUX_LOG" ]]; then
-    exec umu-run "$LARP_EXE" zip-logs --play-log "$(larp_to_wine_path "$LARP_LINUX_LOG")"
+    log_args=(--play-log "$(larp_to_wine_path "$LARP_LINUX_LOG")")
+    log_mount=("$LARP_LINUX_LOG")
+  else
+    printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$LARP_LINUX_LOG" >&2
   fi
-  printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$LARP_LINUX_LOG" >&2
-  exec umu-run "$LARP_EXE" zip-logs
+  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$WINEPREFIX" "${log_mount[@]}")"
+  if [[ -n "$PV_RW" ]]; then
+    export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
+  fi
+  exec umu-run "$LARP_EXE" zip-logs "${log_args[@]}"
 fi
 
 GAME_INPUT="${GAME_ARG:-${LARP_GAME_EXE:-}}"
