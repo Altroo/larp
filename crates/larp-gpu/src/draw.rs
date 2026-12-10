@@ -1728,6 +1728,11 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Untouched pre-reset slots skipped because their watched range overlapped
+    /// a GPU-owned (`taken`) buffer with no registered buffer covering it
+    /// (#3064). Stored outside `slots` so the skip persists across full
+    /// `all`-passes until the title actively writes the slot again.
+    stale_taken_skipped: std::collections::HashSet<u32>,
 }
 
 impl<T> Default for Picks<T> {
@@ -1744,6 +1749,7 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            stale_taken_skipped: Default::default(),
         }
     }
 }
@@ -1759,11 +1765,6 @@ struct Span<T = crate::shadow::Shadow> {
     max_to: u64,
 }
 
-/// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
-/// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
-/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
-/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
-/// `u64::MAX`, which is admitted once.
 /// Returns true when a heap-pass slot was NOT written since the last pass,
 /// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
 /// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
@@ -1783,9 +1784,45 @@ fn should_skip_stale_taken_slot(
     touches_taken() && !has_registered()
 }
 
+/// Evaluates and persists the stale-taken skip mark in `skipped` so an
+/// untouched pre-reset slot remains skipped across subsequent full `all`-passes
+/// (even after `picks.update(index, None)` drops it from `picks.slots`) until
+/// the title actively writes `index` again (`was_written == true`).
+fn resolve_stale_taken_skip(
+    skipped: &mut std::collections::HashSet<u32>,
+    index: u32,
+    was_written: bool,
+    prev_watch: Option<(u64, u64)>,
+    touches_taken: impl FnOnce(u64, u64) -> bool,
+    has_registered: impl FnOnce(u64, u64) -> bool,
+) -> bool {
+    if was_written {
+        skipped.remove(&index);
+        return false;
+    }
+    if skipped.contains(&index) {
+        return true;
+    }
+    let Some(watch) = prev_watch else {
+        return false;
+    };
+    if should_skip_stale_taken_slot(
+        false,
+        watch,
+        || touches_taken(watch.0, watch.1),
+        || has_registered(watch.0, watch.1),
+    ) {
+        skipped.insert(index);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod stale_taken_slot_tests {
-    use super::should_skip_stale_taken_slot;
+    use super::{resolve_stale_taken_skip, should_skip_stale_taken_slot};
+    use std::collections::HashSet;
 
     #[test]
     fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
@@ -1833,8 +1870,52 @@ mod stale_taken_slot_tests {
         assert!(!skip);
         assert!(!checked_reg);
     }
+
+    #[test]
+    fn skipped_slot_persists_across_full_all_pass_until_rewritten() {
+        let mut skipped = HashSet::new();
+        let slot = 42u32;
+
+        // Pass 1 (after reset): slot is untouched, watched range overlaps taken without registered buffer -> skipped & marked.
+        assert!(resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            Some((0x1000, 0x2000)),
+            |_, _| true,
+            |_, _| false,
+        ));
+        assert!(skipped.contains(&slot));
+
+        // Pass 2 (full `all`-pass after `picks.update(slot, None)` dropped it from `picks.slots`, so `prev_watch == None`):
+        // must STAY skipped without re-running `host.mirror`.
+        assert!(resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            None,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        ));
+
+        // Pass 3 (title actively rewrites `slot`): mark clears and slot mirrors normally.
+        assert!(!resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            true,
+            None,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        ));
+        assert!(!skipped.contains(&slot));
+    }
 }
 
+/// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
+/// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
+/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
+/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
+/// `u64::MAX`, which is admitted once.
 fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
     let stamp = frame.saturating_add(1);
     last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
@@ -4172,19 +4253,15 @@ impl State {
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let was_written = written_slots.binary_search(&index).is_ok();
-            let skip_stale_taken = picks.slots.get(&index).is_some_and(|prev| {
-                should_skip_stale_taken_slot(
-                    was_written,
-                    prev.watch,
-                    || {
-                        crate::regions::touches_taken(
-                            prev.watch.0 as usize,
-                            prev.watch.1.saturating_sub(prev.watch.0) as usize,
-                        )
-                    },
-                    || crate::shadow::has_registered(prev.watch.0, prev.watch.1.saturating_sub(prev.watch.0)),
-                )
-            });
+            let prev_watch = picks.slots.get(&index).map(|p| p.watch);
+            let skip_stale_taken = resolve_stale_taken_skip(
+                &mut picks.stale_taken_skipped,
+                index,
+                was_written,
+                prev_watch,
+                |from, to| crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize),
+                |from, to| crate::shadow::has_registered(from, to.saturating_sub(from)),
+            );
             let view = if skip_stale_taken {
                 None
             } else {
@@ -4223,7 +4300,8 @@ impl State {
                 _ => None,
             };
             #[cfg(feature = "diagnostics")]
-            if let Some((written, seq_then, ended_then)) = swept
+            if !skip_stale_taken
+                && let Some((written, seq_then, ended_then)) = swept
                 && let before = picks.slots.get(&index)
                 && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
