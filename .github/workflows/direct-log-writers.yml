@@ -1,0 +1,52 @@
+name: Check overlapping direct-launch logs
+
+on:
+  push:
+    branches: [ci/5493-direct-log-writers]
+
+permissions:
+  contents: read
+
+jobs:
+  two-processes:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      ORIGINAL: 149aec6c912ccc04852fb981b90e173e8ce3f9f8
+      CANDIDATE: f9ff57bf5eb7987ca56891f3eb036aa33e1d91a4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+
+      - name: Prepare the two source revisions
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          git -C source worktree add --detach ../work "$ORIGINAL"
+          test "$(git -C source rev-parse "$CANDIDATE^^")" = "$ORIGINAL"
+          mkdir -p work/apps/larp/examples
+          cp source/.github/validation/5493/direct_log_writer.rs work/apps/larp/examples/
+
+      - name: Reproduce the overlapping writes on the PR head
+        working-directory: work
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ORIGINAL"
+          cargo +1.100.1 build --locked -p larp --example direct_log_writer
+          python ../source/.github/validation/5493/compare.py target/debug/examples/direct_log_writer.exe original
+
+      - name: Repeat with writer exclusion and run the log tests
+        working-directory: work
+        run: |
+          set -euo pipefail
+          git switch --detach "$CANDIDATE"
+          cargo +1.100.1 build --locked -p larp --example direct_log_writer
+          python ../source/.github/validation/5493/compare.py target/debug/examples/direct_log_writer.exe candidate
+          cargo +1.100.1 test --locked -p larp --bin larp own_log::tests
