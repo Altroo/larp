@@ -8,17 +8,30 @@
 //!
 //! Such a run sends both to that same file itself, from before the log's
 //! first line: every line a launcher would have kept, in the order written.
-//! The console says where the log went, as the launcher does.
+//! The console says where the log went, as the launcher does. A run started
+//! with no standard handles at all (detached from any console) keeps its log
+//! the same way: nothing else would.
 
 use std::path::{Path, PathBuf};
 
+/// Where a standard stream goes, as far as keeping the log is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// A console window: the lines are shown, and gone when it closes.
+    Console,
+    /// No handle at all: the lines go nowhere.
+    Missing,
+    /// A file or a pipe: a launcher or the user keeps the lines.
+    Elsewhere,
+}
+
 /// Where a run started from the package's `bin` folder keeps its log:
 /// `<package>\logs\play.log`, the launchers' file. `None` when standard
-/// output or standard error is already sent somewhere other than a console
-/// (a launcher's file, a pipe, a redirect the user asked for), or when the
-/// executable is not in a folder named `bin` (a build tree, a copy).
-pub fn path(stdout_is_console: bool, stderr_is_console: bool, exe: &Path) -> Option<PathBuf> {
-    if !stdout_is_console || !stderr_is_console {
+/// output or standard error is already sent to a file or a pipe (a
+/// launcher's file, a redirect the user asked for), or when the executable
+/// is not in a folder named `bin` (a build tree, a copy).
+pub fn path(stdout: Stream, stderr: Stream, exe: &Path) -> Option<PathBuf> {
+    if stdout == Stream::Elsewhere || stderr == Stream::Elsewhere {
         return None;
     }
     let bin = exe.parent()?;
@@ -30,20 +43,26 @@ pub fn path(stdout_is_console: bool, stderr_is_console: bool, exe: &Path) -> Opt
 
 /// Sends standard output and standard error to `logs\play.log` when
 /// [`path`] gives one, replacing an earlier file there as the launchers do.
-/// If the file cannot be made, the log stays in the console.
+/// If the file cannot be made or the handles cannot be changed, the log
+/// stays where it was.
 #[cfg(windows)]
 pub fn keep() {
     use std::io::IsTerminal;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let Some(log) = path(std::io::stdout().is_terminal(), std::io::stderr().is_terminal(), &exe) else {
+    let stdout = stream(STD_OUTPUT_HANDLE, std::io::stdout().is_terminal());
+    let stderr = stream(STD_ERROR_HANDLE, std::io::stderr().is_terminal());
+    let Some(log) = path(stdout, stderr, &exe) else {
         return;
     };
     match create(&log) {
         Ok(file) => {
             eprintln!("log:  {}", log.display());
-            redirect(file);
+            if let Err(e) = redirect(file) {
+                eprintln!("log:  {} not kept ({e}); the log stays in this window", log.display());
+            }
         }
         Err(e) => eprintln!("log:  {} not written ({e}); the log stays in this window", log.display()),
     }
@@ -51,6 +70,59 @@ pub fn keep() {
 
 #[cfg(not(windows))]
 pub fn keep() {}
+
+/// Where the standard stream `id` goes: `is_terminal` is what Rust's
+/// `IsTerminal` says of it, false both for a file or pipe and for no handle.
+#[cfg(windows)]
+fn stream(id: u32, is_terminal: bool) -> Stream {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::GetStdHandle;
+    // SAFETY: reads the process's handle table entry; no pointers.
+    let handle = unsafe { GetStdHandle(id) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        Stream::Missing
+    } else if is_terminal {
+        Stream::Console
+    } else {
+        Stream::Elsewhere
+    }
+}
+
+/// Which standard stream [`point_both`] changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Out,
+    Err,
+}
+
+/// What [`point_both`] left the two streams pointing at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pointed {
+    /// Both go to the new handle.
+    Both,
+    /// Neither: both are as they were.
+    Neither,
+    /// Standard output still goes to the new handle (giving it its old one
+    /// back failed too), so that handle must stay open.
+    OutOnly,
+}
+
+/// Points standard output, then standard error, at `to` through `set` (the
+/// OS call, `SetStdHandle`). If the second call fails, standard output gets
+/// `old_out` back, so the two do not end up split between the file and where
+/// they were.
+fn point_both<H: Copy>(to: H, old_out: H, mut set: impl FnMut(Which, H) -> bool) -> Pointed {
+    if !set(Which::Out, to) {
+        return Pointed::Neither;
+    }
+    if set(Which::Err, to) {
+        Pointed::Both
+    } else if set(Which::Out, old_out) {
+        Pointed::Neither
+    } else {
+        Pointed::OutOnly
+    }
+}
 
 fn create(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
@@ -63,32 +135,51 @@ fn create(path: &Path) -> std::io::Result<std::fs::File> {
 /// for both so their lines keep their order. Rust's `stdout()` and
 /// `stderr()` look the handle up at each write, so every later line, the
 /// tracing ones included, goes to the file. The handle stays open for the
-/// rest of the process.
+/// rest of the process. If either cannot be changed, both are put back as
+/// they were and the file is closed (left open only if standard output
+/// cannot be given its old handle back).
 #[cfg(windows)]
-fn redirect(file: std::fs::File) {
+fn redirect(file: std::fs::File) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     let _ = std::io::stdout().flush();
+    // SAFETY: reads the process's handle table entry; no pointers.
+    let old_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     let handle = file.into_raw_handle();
-    // SAFETY: `handle` is an open file handle owned by nobody else from here
-    // on; it is never closed, so it stays valid for every later write.
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, handle);
-        SetStdHandle(STD_ERROR_HANDLE, handle);
+    let mut error = None;
+    let pointed = point_both(handle, old_out, |which, to| {
+        let id = if which == Which::Out { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE };
+        // SAFETY: `to` is either the open file handle, which is never closed
+        // while it is a standard handle, or the handle standard output had.
+        let ok = unsafe { SetStdHandle(id, to) } != 0;
+        if !ok && error.is_none() {
+            error = Some(std::io::Error::last_os_error());
+        }
+        ok
+    });
+    match pointed {
+        Pointed::Both => return Ok(()),
+        // SAFETY: `handle` came from `into_raw_handle` above and, both
+        // standard handles being as they were, nothing else holds it.
+        Pointed::Neither => drop(unsafe { std::fs::File::from_raw_handle(handle) }),
+        // Standard output still writes to it: it stays open.
+        Pointed::OutOnly => {}
     }
+    Err(error.unwrap_or_else(std::io::Error::last_os_error))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{create, path};
+    use super::Stream::{Console, Elsewhere, Missing};
+    use super::{Pointed, Which, create, path, point_both};
     use std::path::Path;
 
     #[test]
     fn a_run_started_from_bin_in_a_console_keeps_logs_play_log() {
         for exe in [r"D:\Games\Larp\bin\larp.exe", r"D:\Games\Larp\BIN\larp.exe"] {
             assert_eq!(
-                path(true, true, Path::new(exe)).as_deref(),
+                path(Console, Console, Path::new(exe)).as_deref(),
                 Some(Path::new(r"D:\Games\Larp\logs\play.log")),
                 "{exe}"
             );
@@ -96,19 +187,60 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_no_standard_handles_keeps_logs_play_log_too() {
+        // Started detached from any console: the lines would go nowhere.
+        let exe = Path::new(r"D:\Games\Larp\bin\larp.exe");
+        let log = Some(Path::new(r"D:\Games\Larp\logs\play.log"));
+        assert_eq!(path(Missing, Missing, exe).as_deref(), log);
+        assert_eq!(path(Console, Missing, exe).as_deref(), log);
+        assert_eq!(path(Missing, Console, exe).as_deref(), log);
+    }
+
+    #[test]
     fn a_launcher_or_user_redirect_is_left_alone() {
         let exe = Path::new(r"D:\Games\Larp\bin\larp.exe");
         // The launchers send both to logs\play.log themselves.
-        assert_eq!(path(false, false, exe), None);
+        assert_eq!(path(Elsewhere, Elsewhere, exe), None);
         // `larp run ... > out.txt` or `2> err.txt`: the user's choice stands.
-        assert_eq!(path(false, true, exe), None);
-        assert_eq!(path(true, false, exe), None);
+        assert_eq!(path(Elsewhere, Console, exe), None);
+        assert_eq!(path(Console, Elsewhere, exe), None);
+        assert_eq!(path(Elsewhere, Missing, exe), None);
+        assert_eq!(path(Missing, Elsewhere, exe), None);
     }
 
     #[test]
     fn no_log_file_outside_a_package_bin_folder() {
-        assert_eq!(path(true, true, Path::new(r"D:\src\larp\target\release\larp.exe")), None);
-        assert_eq!(path(true, true, Path::new("larp.exe")), None);
+        assert_eq!(path(Console, Console, Path::new(r"D:\src\larp\target\release\larp.exe")), None);
+        assert_eq!(path(Console, Console, Path::new("larp.exe")), None);
+    }
+
+    /// Runs [`point_both`] with handles as numbers: standard output starts at
+    /// 1, standard error at 2, the file is 9; `fail` lists the calls (in
+    /// order, from 0) that fail. Gives what it returned and where the two
+    /// streams point after it.
+    fn point_with(fail: &[usize]) -> (Pointed, u32, u32) {
+        let (mut out, mut err, mut call) = (1u32, 2u32, 0usize);
+        let pointed = point_both(9u32, 1u32, |which, to| {
+            let ok = !fail.contains(&call);
+            call += 1;
+            if ok {
+                *(if which == Which::Out { &mut out } else { &mut err }) = to;
+            }
+            ok
+        });
+        (pointed, out, err)
+    }
+
+    #[test]
+    fn both_streams_go_to_the_file_together_or_neither_does() {
+        assert_eq!(point_with(&[]), (Pointed::Both, 9, 9));
+        // Standard output refused: nothing changes.
+        assert_eq!(point_with(&[0]), (Pointed::Neither, 1, 2));
+        // Standard error refused: standard output gets its old handle back,
+        // so the two are not split between the file and the console.
+        assert_eq!(point_with(&[1]), (Pointed::Neither, 1, 2));
+        // Giving it back refused too: the file must stay open.
+        assert_eq!(point_with(&[1, 2]), (Pointed::OutOnly, 9, 2));
     }
 
     #[test]

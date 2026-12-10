@@ -221,11 +221,17 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
+    // starts it), with no launcher to keep the log, keeps it in the package's
+    // logs\play.log as the launchers do, from its first line on.
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Run { .. }) {
+        own_log::keep();
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -268,9 +274,6 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Started by itself (as Steam starts it), with no launcher to keep the log:
-            // keep it in the package's logs\play.log, as the launchers do.
-            own_log::keep();
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before
