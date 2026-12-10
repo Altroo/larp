@@ -2066,24 +2066,36 @@ impl Mine {
     }
 }
 
-/// The kept view of table entry `i`, retired now because the title
-/// released the resource it answers for `generation`: its key cleared
-/// first (a bind finds it answers no more), its place cleared with it,
-/// and its view handed back for the caller to [`retire`] (its slot and
-/// host resource let go only once no live list could still be reading
-/// it, the module notes "The order of lists"). `None` if `generation` no
-/// longer answers (a later generation's making already replaced or is
-/// replacing it, which retires this one on its own path), or the entry
-/// holds no view to retire (already let go by [`sweep`]).
+/// Stop lock-free binds from finding this generation. A maker can have read
+/// the old view before release and publish it while still holding the entry.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
+/// Called under the views' lock. A maker allocates its entry before it asks
+/// for the view, so an unallocated page has no old generation to retire.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
+    count(N::Releases);
+    let Some(e) = entry_made(i) else { return false };
+    clear_released_key(e, generation);
+    true
+}
+
+/// After the views' lock is released, wait for any maker that saw the old
+/// generation. A range change can already have cleared its published key,
+/// or a new generation can have taken its place; the kept record identifies it.
 fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
     let e = table.made(i)?;
-    let key = e.key.load(Acquire);
-    if !answers(key, generation) || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
         return None;
     }
-    moved_now();
-    count(N::Cleared);
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
     e.view.store(std::ptr::null_mut(), Release);
     let kept = held.take()?;
     if kept.range.is_some()
@@ -2094,15 +2106,7 @@ fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, ge
     Some(Ended::Kept(kept))
 }
 
-/// The title released the resource table entry `i` answers for at
-/// `generation`: its kept view, if it still has one, is retired now
-/// (not left for [`sweep`] to find, which may be held back for seconds
-/// under load, `#4810`), so the layer's own reference beside the slot
-/// (`Staged::resource`) is let go in the release path, before the title's
-/// other references are, and the host cannot destroy the object while a
-/// descriptor still shows it.
-pub(crate) fn forgot(i: u32, generation: u32) {
-    count(N::Releases);
+pub(crate) fn retire_released(i: u32, generation: u32) {
     if let Some(ended) = forgot_in(&TABLE, &RANGED, i, generation) {
         retire(ended);
     }
@@ -2808,6 +2812,81 @@ mod tests {
         // racing second call must not panic or retire another entry's
         // view).
         assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+    }
+
+    fn check_reused_entry_survives_release() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7;
+        put_entry(&table, &ranged, idx, 10, 3 << 32, Some((0x2000, 0x2100)));
+        let e = table.made(idx).unwrap();
+        clear_released_key(e, 3);
+        put_entry(&table, &ranged, idx, 11, 4 << 32, Some((0x4000, 0x4100)));
+        let replacement = e.view.load(Acquire);
+        assert!(forgot_in(&table, &ranged, idx, 3).is_none());
+        assert_eq!(e.key.load(Acquire), 4 << 32);
+        assert_eq!(e.view.load(Acquire), replacement);
+        assert_eq!(e.used.load(Relaxed), 11);
+        assert_eq!(ranged.lock().unwrap().as_ref().unwrap().by_id[&idx].1, 0x4000);
+    }
+
+    #[test]
+    fn forget_retires_a_changed_view_after_its_last_live_list() {
+        // The production view table, range index and list order are process globals.
+        const CHILD: &str = "LARP_TEST_FORGET_CHANGED_VIEW";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::stage::tests::forget_retires_a_changed_view_after_its_last_live_list"])
+                .env(CHILD, "1")
+                .output()
+                .expect("the isolated GPU test binary started");
+            let log = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success() && log.contains("1 passed;"), "{log}");
+            return;
+        }
+
+        check_reused_entry_survives_release();
+
+        let token = Box::new(1u8);
+        let resource = std::ptr::from_ref(token.as_ref()) as usize;
+        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let range = (0x2000, 0x2100);
+        let mut live = Live::default();
+        live.begin();
+        put_entry(&TABLE, &RANGED, idx, 1, u64::from(generation) << 32, Some(range));
+        let e = entry_made(idx).unwrap();
+        let held = Arc::downgrade(e.kept.lock().unwrap().as_ref().unwrap());
+
+        changed(range.0, range.1);
+        assert_eq!(e.key.load(Acquire), 0);
+        let old_count = super::super::ended_count();
+        std::thread::scope(|scope| {
+            let maker = e.kept.lock().unwrap();
+            let release = scope.spawn(|| super::super::forget(resource));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            // A maker holding the entry must still be able to look up its
+            // generation while the releaser waits to retire it. Only probe the
+            // table with try_lock so a failure also lets the worker finish.
+            let table_unlocked = loop {
+                if super::super::ended_count() != old_count
+                    && let Ok(views) = super::super::VIEWS.try_lock()
+                {
+                    break views.list[idx as usize].1 != generation;
+                }
+                if std::time::Instant::now() >= deadline { break false; }
+                std::thread::yield_now();
+            };
+            drop(maker);
+            release.join().unwrap();
+            assert!(table_unlocked, "release held the view table while waiting for the staged entry");
+        });
+        assert!(matches!(take_kept(idx, generation), Got::Gone));
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert!(!RANGED.lock().unwrap().as_ref().unwrap().by_id.contains_key(&idx));
+        assert!(held.upgrade().is_some());
+        live.end();
+        assert!(held.upgrade().is_none());
     }
 
     #[test]
