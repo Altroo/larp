@@ -1,0 +1,35 @@
+name: Deferred heap view recovery
+on:
+  push:
+    branches: [ci/5071-incremental-heap-watch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 1b938634bc6bf88d461c03044d512a0f47fa86b5
+          persist-credentials: false
+      - name: Verify the tested source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "1b938634bc6bf88d461c03044d512a0f47fa86b5"
+          rustc --version
+      - name: Run the incremental and table-backed view regressions
+        run: cargo test --locked -p larp-gpu --lib stale_taken_slot_tests
+      - name: Test the workspace
+        run: cargo test --locked --workspace
+      - name: Verify the Windows pipeline blob identity guard
+        run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+      - name: Check the workspace with diagnostics
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Run the GPU recovery tests with diagnostics
+        run: cargo test --locked -p larp-gpu --features diagnostics --lib stale_taken_slot_tests
+      - name: Run the shader tests with diagnostics
+        run: cargo test --locked -p larp-shader --features diagnostics
+      - name: Build the Windows release
+        run: cargo build --locked --release -p larp
