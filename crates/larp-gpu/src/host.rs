@@ -18835,8 +18835,6 @@ fn switch_borderless(hwnd: HWND) {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
         // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
@@ -18867,6 +18865,17 @@ fn switch_borderless(hwnd: HWND) {
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
+        // Changing the style or position can synchronously destroy the window.
+        // Save its placement first so WM_NCDESTROY can discard it.
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+            hwnd: hwnd.0 as usize,
+            style,
+            ex_style,
+            placement,
+            topmost: short,
+        });
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let _ = SetWindowPos(
             hwnd,
             Some(z_after),
@@ -18876,13 +18885,6 @@ fn switch_borderless(hwnd: HWND) {
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
-            hwnd: hwnd.0 as usize,
-            style,
-            ex_style,
-            placement,
-            topmost: short,
-        });
         tracing::debug!(
             left = m.left,
             top = m.top,
