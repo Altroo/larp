@@ -1,0 +1,33 @@
+name: Staged view retirement
+on:
+  push:
+    branches: [ci/4831-staged-retirement]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: d11582bb94d3f6e0367122169981f0483b3ef5fe
+          persist-credentials: false
+      - name: Verify source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "d11582bb94d3f6e0367122169981f0483b3ef5fe"
+          rustc --version
+      - name: Test the release path and live-list lifetime
+        run: cargo test --locked -p larp-gpu --lib descriptor::stage::tests::forget_retires_a_changed_view_after_its_last_live_list -- --exact
+      - name: Test the workspace
+        run: cargo test --locked --workspace
+      - name: Verify Windows pipeline blob identity
+        run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+      - name: Check the workspace with diagnostics
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Test descriptor staging with diagnostics
+        run: cargo test --locked -p larp-gpu --features diagnostics --lib descriptor::stage::tests
+      - name: Build the Windows release
+        run: cargo build --locked --release -p larp
