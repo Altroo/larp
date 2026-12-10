@@ -56,7 +56,17 @@ fn create(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::File::create(path)
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        // zip-logs can read a live log. A second writer falls back to its console.
+        file.share_mode(FILE_SHARE_READ);
+    }
+    file.open(path)
 }
 
 /// Makes `file` the process's standard output and standard error, one handle
