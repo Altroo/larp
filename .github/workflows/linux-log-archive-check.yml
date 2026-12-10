@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE_SHA: 98945363f44ad827d6deaf5347c38b0f8f602db1
+  SOURCE_SHA: 6eb078ae61255f9910ead5091ee5e72b6c39f8d9
 jobs:
   launcher:
     if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
@@ -61,6 +61,8 @@ jobs:
           data = outside / "data"
           title = data / "7952987A"
           title.mkdir(parents=True)
+          (data / "stalls.log").write_text("GPU stall /home/host-account/session", encoding="utf-8")
+          (data / "private.log").write_text("unrelated data", encoding="utf-8")
           (title / "crashes.log").write_text("external crash marker", encoding="utf-8")
           release = pathlib.Path("target/release/larp.exe").resolve()
           for kind in ["plain", "launcher"]:
@@ -77,6 +79,8 @@ jobs:
               assert len(archives) == 1, archives
               with zipfile.ZipFile(archives[0]) as archive:
                   names = archive.namelist()
+                  assert archive.read("data/stalls.log") == b"GPU stall /home/<user>/session", names
+                  assert names.count("data/stalls.log") == 1 and all("private.log" not in name for name in names)
                   assert archive.read("data/7952987A/crashes.log") == b"external crash marker", names
                   assert ("launcher/play.log" in names) == (kind == "launcher"), names
                   if kind == "launcher":
