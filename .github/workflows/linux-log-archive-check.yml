@@ -1,0 +1,84 @@
+name: Linux log archive comparison
+on:
+  push:
+    branches: [ci/5552-linux-log-archive]
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: abb977477be08939a4412e6cc8889404a9aaef70
+jobs:
+  launcher:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Check Linux scripts and the package launcher
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          while IFS= read -r -d '' script; do
+            if LC_ALL=C grep -q $'\r' "$script"; then exit 1; fi
+            bash -n "$script"
+          done < <(find linux -type f \( -name '*.sh' -o -name '*.env' \) -print0)
+          bash linux/tests/zip-logs.sh
+          bash linux/tests/reexec-in-nix.sh
+          bash linux/tests/inhibit-idle.sh
+  windows:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source and run workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          cargo test --locked --workspace 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -F 'launcher_log_outside_the_package_is_collected_once_without_its_neighbors ... ok' "$RUNNER_TEMP/tests.log"
+          grep -F 'legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory ... ok' "$RUNNER_TEMP/tests.log"
+      - name: Diagnostics
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Release build
+        run: cargo build --locked --release -p larp
+      - name: Read the archives produced by the release executable
+        shell: python
+        run: |
+          import os, pathlib, shutil, subprocess, tempfile, zipfile
+          directory = pathlib.Path(tempfile.mkdtemp())
+          outside = directory / "external data"
+          outside.mkdir()
+          play = outside / "custom session.txt"
+          play.write_text("external playback marker", encoding="utf-16")
+          (outside / "unrelated.log").write_text("private file", encoding="utf-8")
+          data = outside / "data"
+          title = data / "7952987A"
+          title.mkdir(parents=True)
+          (title / "crashes.log").write_text("external crash marker", encoding="utf-8")
+          release = pathlib.Path("target/release/larp.exe").resolve()
+          for kind in ["plain", "launcher"]:
+              root = directory / kind
+              (root / "bin").mkdir(parents=True)
+              exe = root / "bin" / "larp.exe"
+              shutil.copyfile(release, exe)
+              env = dict(os.environ, LARP_DATA_DIR=str(data))
+              args = [str(exe), "zip-logs"]
+              if kind == "launcher":
+                  args += ["--play-log", str(play)]
+              subprocess.run(args, check=True, cwd=root, env=env)
+              archives = list(root.rglob("larp-logs-*.zip"))
+              assert len(archives) == 1, archives
+              with zipfile.ZipFile(archives[0]) as archive:
+                  names = archive.namelist()
+                  assert archive.read("data/7952987A/crashes.log") == b"external crash marker", names
+                  assert ("launcher/play.log" in names) == (kind == "launcher"), names
+                  if kind == "launcher":
+                      assert archive.read("launcher/play.log") == b"external playback marker"
+                  assert not any("unrelated" in n for n in names), names
+              print(kind, names)
