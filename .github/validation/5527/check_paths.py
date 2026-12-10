@@ -81,7 +81,8 @@ def main(archive):
     assert version.startswith("5.1."), version
     print(f"Windows PowerShell {version}, system ANSI code page {codepage}", flush=True)
     with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
+        # PowerShell expands the runner's 8.3 temp-directory alias in PSScriptRoot.
+        root = Path(directory).resolve()
         source = root / "source"
         binary_dir = source / "bin"
         binary_dir.mkdir(parents=True)
