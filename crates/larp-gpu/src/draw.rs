@@ -1732,7 +1732,14 @@ struct Picks<T = crate::shadow::Shadow> {
     /// a GPU-owned (`taken`) buffer with no registered buffer covering it
     /// (#3064). Stored outside `slots` so the skip persists across full
     /// `all`-passes until the title actively writes the slot again.
-    stale_taken_skipped: std::collections::HashSet<u32>,
+    /// Slots skipped because their pre-reset watched range overlapped a
+    /// GPU-taken buffer without a registered buffer covering that range.
+    /// Stores the watched `(start, end)` range so subsequent full `all`-passes
+    /// keep skipping while the range is still taken and unregistered, yet
+    /// automatically resume mirroring if the taken buffer is released
+    /// (`regions::untake`), a buffer registers over that range, or the title
+    /// actively rewrites the slot.
+    stale_taken_skipped: std::collections::HashMap<u32, (u64, u64)>,
 }
 
 impl<T> Default for Picks<T> {
@@ -1784,12 +1791,14 @@ fn should_skip_stale_taken_slot(
     touches_taken() && !has_registered()
 }
 
-/// Evaluates and persists the stale-taken skip mark in `skipped` so an
-/// untouched pre-reset slot remains skipped across subsequent full `all`-passes
-/// (even after `picks.update(index, None)` drops it from `picks.slots`) until
-/// the title actively writes `index` again (`was_written == true`).
+/// Evaluates and persists the stale-taken skip mark (alongside its watched
+/// range) in `skipped` so an untouched pre-reset slot remains skipped across
+/// subsequent full `all`-passes while its watched range still overlaps a taken
+/// buffer with no registered buffer, and clears automatically if the title
+/// rewrites `index`, the taken buffer is released (`regions::untake`), or a
+/// buffer registers over that range.
 fn resolve_stale_taken_skip(
-    skipped: &mut std::collections::HashSet<u32>,
+    skipped: &mut std::collections::HashMap<u32, (u64, u64)>,
     index: u32,
     was_written: bool,
     prev_watch: Option<(u64, u64)>,
@@ -1800,10 +1809,7 @@ fn resolve_stale_taken_skip(
         skipped.remove(&index);
         return false;
     }
-    if skipped.contains(&index) {
-        return true;
-    }
-    let Some(watch) = prev_watch else {
+    let Some(watch) = prev_watch.or_else(|| skipped.get(&index).copied()) else {
         return false;
     };
     if should_skip_stale_taken_slot(
@@ -1812,9 +1818,10 @@ fn resolve_stale_taken_skip(
         || touches_taken(watch.0, watch.1),
         || has_registered(watch.0, watch.1),
     ) {
-        skipped.insert(index);
+        skipped.insert(index, watch);
         true
     } else {
+        skipped.remove(&index);
         false
     }
 }
@@ -1822,7 +1829,7 @@ fn resolve_stale_taken_skip(
 #[cfg(test)]
 mod stale_taken_slot_tests {
     use super::{resolve_stale_taken_skip, should_skip_stale_taken_slot};
-    use std::collections::HashSet;
+    use std::collections::HashMap;
 
     #[test]
     fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
@@ -1873,30 +1880,31 @@ mod stale_taken_slot_tests {
 
     #[test]
     fn skipped_slot_persists_across_full_all_pass_until_rewritten() {
-        let mut skipped = HashSet::new();
+        let mut skipped = HashMap::new();
         let slot = 42u32;
 
-        // Pass 1 (after reset): slot is untouched, watched range overlaps taken without registered buffer -> skipped & marked.
+        // Pass 1 (after reset): slot is untouched, watched range overlaps taken without registered buffer -> skipped & marked with range.
         assert!(resolve_stale_taken_skip(
             &mut skipped,
             slot,
             false,
             Some((0x1000, 0x2000)),
-            |_, _| true,
+            |a, b| (a, b) == (0x1000, 0x2000),
             |_, _| false,
         ));
-        assert!(skipped.contains(&slot));
+        assert_eq!(skipped.get(&slot), Some(&(0x1000, 0x2000)));
 
         // Pass 2 (full `all`-pass after `picks.update(slot, None)` dropped it from `picks.slots`, so `prev_watch == None`):
-        // must STAY skipped without re-running `host.mirror`.
+        // rechecks stored range -> still taken and unregistered -> stays skipped.
         assert!(resolve_stale_taken_skip(
             &mut skipped,
             slot,
             false,
             None,
-            |_, _| unreachable!(),
-            |_, _| unreachable!(),
+            |a, b| (a, b) == (0x1000, 0x2000),
+            |_, _| false,
         ));
+        assert_eq!(skipped.get(&slot), Some(&(0x1000, 0x2000)));
 
         // Pass 3 (title actively rewrites `slot`): mark clears and slot mirrors normally.
         assert!(!resolve_stale_taken_skip(
@@ -1907,7 +1915,26 @@ mod stale_taken_slot_tests {
             |_, _| unreachable!(),
             |_, _| unreachable!(),
         ));
-        assert!(!skipped.contains(&slot));
+        assert!(!skipped.contains_key(&slot));
+    }
+
+    #[test]
+    fn skipped_slot_clears_when_taken_released_or_buffer_registered_without_rewrite() {
+        let mut skipped = HashMap::new();
+        let slot_a = 10u32;
+        let slot_b = 11u32;
+
+        // Both slots start skipped after reset.
+        assert!(resolve_stale_taken_skip(&mut skipped, slot_a, false, Some((0x3000, 0x4000)), |_, _| true, |_, _| false));
+        assert!(resolve_stale_taken_skip(&mut skipped, slot_b, false, Some((0x5000, 0x6000)), |_, _| true, |_, _| false));
+
+        // Taken buffer released (`regions::untake`) without descriptor rewrite -> clears & mirrors again.
+        assert!(!resolve_stale_taken_skip(&mut skipped, slot_a, false, None, |_, _| false, |_, _| unreachable!()));
+        assert!(!skipped.contains_key(&slot_a));
+
+        // Registered buffer covers range without descriptor rewrite -> clears & mirrors again.
+        assert!(!resolve_stale_taken_skip(&mut skipped, slot_b, false, None, |_, _| true, |_, _| true));
+        assert!(!skipped.contains_key(&slot_b));
     }
 }
 
