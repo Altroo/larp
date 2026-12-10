@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE_SHA: abb977477be08939a4412e6cc8889404a9aaef70
+  SOURCE_SHA: 98945363f44ad827d6deaf5347c38b0f8f602db1
 jobs:
   launcher:
     if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
@@ -23,7 +23,8 @@ jobs:
             if LC_ALL=C grep -q $'\r' "$script"; then exit 1; fi
             bash -n "$script"
           done < <(find linux -type f \( -name '*.sh' -o -name '*.env' \) -print0)
-          bash linux/tests/zip-logs.sh
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/larp-zip-test
+          TMPDIR=/mnt/larp-zip-test bash linux/tests/zip-logs.sh
           bash linux/tests/reexec-in-nix.sh
           bash linux/tests/inhibit-idle.sh
   windows:
@@ -55,7 +56,7 @@ jobs:
           outside = directory / "external data"
           outside.mkdir()
           play = outside / "custom session.txt"
-          play.write_text("external playback marker", encoding="utf-16")
+          play.write_text("external playback marker /home/host-account/session", encoding="utf-16")
           (outside / "unrelated.log").write_text("private file", encoding="utf-8")
           data = outside / "data"
           title = data / "7952987A"
@@ -79,6 +80,6 @@ jobs:
                   assert archive.read("data/7952987A/crashes.log") == b"external crash marker", names
                   assert ("launcher/play.log" in names) == (kind == "launcher"), names
                   if kind == "launcher":
-                      assert archive.read("launcher/play.log") == b"external playback marker"
+                      assert archive.read("launcher/play.log") == b"external playback marker /home/<user>/session"
                   assert not any("unrelated" in n for n in names), names
               print(kind, names)
