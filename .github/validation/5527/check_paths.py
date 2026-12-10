@@ -50,7 +50,8 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     log_name = "custom.log" if with_override else "play.log"
     log_file = package / "logs" / log_name
     log_file.parent.mkdir()
-    log_file.write_bytes(b"old log")
+    if with_override:
+        log_file.write_bytes(b"old log")
     if with_override:
         (package / "user.ps1").write_text(
             "$env:PROBE_OVERRIDE = 'yes'\n$log = Join-Path $logs 'custom.log'\n", "ascii")

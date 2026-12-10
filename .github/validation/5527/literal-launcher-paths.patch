@@ -37,12 +37,18 @@
 -Set-Location $here
 +Set-Location -LiteralPath $here
 
-@@ -107,7 +107,8 @@
+@@ -107,7 +107,13 @@
  Write-Host "log:  $log"
 -$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
-+# PowerShell 5.1 treats brackets in an absolute working directory as wildcards.
+-    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
++# Start-Process resolves wildcard paths even for redirection. Both escaped names must exist.
++foreach ($path in @($log, "$log.err")) {
++    [IO.File]::Open($path, 'OpenOrCreate', 'Write').Dispose()
++}
++$stdoutPath = [Management.Automation.WildcardPattern]::Escape($log)
++$stderrPath = [Management.Automation.WildcardPattern]::Escape("$log.err")
 +$p = Start-Process -WorkingDirectory '.' -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
-     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
++    -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
  $null = $p.Handle
  $p.WaitForExit()
 -Get-Content "$log.err" | Add-Content $log
