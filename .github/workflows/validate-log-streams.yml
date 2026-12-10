@@ -1,0 +1,50 @@
+name: Windows logging validation for PR 5493
+on:
+  push:
+    branches: [ci/5493-windows-log-streams]
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - revision: published
+            source: a39a56a978fcefd2eb25b851cac889065faac024
+          - revision: subprocess-test
+            source: 9fa88a5c6e88a5c4f5ac9646803fdd0ced59adae
+    name: Windows ${{ matrix.revision }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - name: Verify checked-out commit
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.source }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          rustc -vV
+      - name: Check real Windows stdout and tracing
+        if: matrix.revision == 'subprocess-test'
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo test --locked -p larp --bin larp -- own_log::windows_process_keeps_stdout_and_tracing --exact | tee "$RUNNER_TEMP/process-test.log"
+          grep -Fx 'test own_log::windows_process_keeps_stdout_and_tracing ... ok' "$RUNNER_TEMP/process-test.log"
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+      - name: Verify native PSO scoping
+        run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+      - name: Check workspace diagnostics
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Test shader diagnostics
+        run: cargo test --locked -p larp-shader --features diagnostics
+      - name: Build release executable
+        run: cargo build --locked --release -p larp
