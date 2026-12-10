@@ -1,0 +1,111 @@
+name: RTX 3060 WaveWide and LanePairs comparison
+
+on:
+  push:
+    branches: [ci/4602-lanepairs-comparison]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 3e7e7017975f3d4526662571198359f8146682d6
+      PATCH: 6f97451880268bbabbda3144004439ea1088f9de
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the two source trees
+        run: |
+          set -euo pipefail
+          git -C source worktree add --detach ../wavewide "$BASE"
+          git -C source worktree add --detach ../lanepairs "$PATCH"
+          test "$(git -C source merge-base "$BASE" "$PATCH")" = efd8157c269eb5c8f051a1e2dae8dd2f25c197ad
+          grep -Fq '(0x2620_6188_6907_2a85, Rule::WaveWide)' wavewide/crates/larp-shader/src/emit/by_hash/whole.rs
+          grep -Fq '(0x2620_6188_6907_2a85, Rule::LanePairs)' lanepairs/crates/larp-shader/src/emit/by_hash/whole.rs
+          git -C source diff --exit-code "$BASE" "$PATCH" -- . \
+            ':(exclude)crates/larp-shader/src/emit/by_hash/whole.rs' \
+            ':(exclude)crates/larp-shader/tests/tiled_shadows.rs'
+          git -C source diff --check "$BASE" "$PATCH"
+
+      - name: Use the same Rust compiler for both builds
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 -Vv
+
+      - name: Run the classifier tests and PR checks
+        working-directory: lanepairs
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 test --locked -p larp-shader --test tiled_shadows
+          cargo +1.100.1 test --locked --workspace
+          cargo +1.100.1 test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+          cargo +1.100.1 check --locked --workspace --features diagnostics
+          cargo +1.100.1 test --locked -p larp-shader --features diagnostics
+
+      - name: Build and smoke-test both release executables
+        run: |
+          set -euo pipefail
+          for variant in wavewide lanepairs; do
+            (
+              cd "$variant"
+              git diff --exit-code HEAD
+              cargo +1.100.1 build --locked --release -p larp
+              ./target/release/larp.exe --version
+              grep -aFq "$(git rev-parse --short=12 HEAD)" target/release/larp.exe
+            )
+            mkdir -p "package/$variant"
+            cp "$variant/target/release/larp.exe" "package/$variant/larp.exe"
+          done
+
+      - name: Record provenance and comparison instructions
+        run: |
+          set -euo pipefail
+          cp lanepairs/LICENSE package/
+          mkdir -p package/licenses/d3d12ma package/licenses/nis
+          cp lanepairs/crates/larp-gpu/d3d12ma/{LICENSE,NOTICES}.txt package/licenses/d3d12ma/
+          cp lanepairs/crates/larp-gpu/src/nis/LICENSE.txt package/licenses/nis/
+          cd package
+          sha256sum wavewide/larp.exe lanepairs/larp.exe > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          if cmp -s wavewide/larp.exe lanepairs/larp.exe; then exit 1; fi
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          cat > README.txt <<'TEXT'
+          Linux/Proton comparison for larpcity/larp issue 4602 and pull request 3854.
+          Both executables use v1.3.1-linux-rc.1, Rust 1.100.1 and the same Windows runner.
+          WaveWide is the classifier version previously tested on the porch:
+          https://github.com/Altroo/larp/tree/3e7e7017975f3d4526662571198359f8146682d6
+          LanePairs carries the classifier rule and test from PR 3854 at 8a09ea13:
+          https://github.com/Altroo/larp/tree/6f97451880268bbabbda3144004439ea1088f9de
+          Both use the shaders and libraries already supplied in your v1.3.1-linux-rc.1 install.
+          The two variants differ only in the NormalCones classifier rule and its test.
+
+          From the extracted artifact directory run: sha256sum -c SHA256SUMS.txt
+          With LARP closed, back up the installed Larp/bin/larp.exe. Copy wavewide/larp.exe
+          in its place. Set local RT shadows to Medium and turn frame generation off in F10.
+          Fully restart. Visit the same porch at the same time of day with the same camera.
+          Once warm, watch for 60 seconds and record how many flashes you see, including zero.
+          If the grid is steady, say so. Keep a clip if possible and save its play.log.
+          The Linux launcher normally writes ~/.local/share/larp/play.log (LARP_LINUX_LOG
+          can override it). Check the build line for 3e7e7017975f and the active FG setting.
+          With LARP closed, repeat using lanepairs/larp.exe. Check the build for 6f9745188026.
+          Keep the settings and cache the same. Observe the same 60 seconds and keep the second
+          log. Restore your original executable after the comparison.
+          TEXT
+
+      - name: Upload the matched pair
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-4602-linux-rc1-wavewide-and-lanepairs
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
