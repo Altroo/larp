@@ -1,0 +1,47 @@
+name: Windows log collector toolchains
+on:
+  push:
+    branches: [ci/5552-zip-toolchains]
+permissions:
+  contents: read
+jobs:
+  zip-tests:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [msvc, gnu]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 98945363f44ad827d6deaf5347c38b0f8f602db1
+          persist-credentials: false
+      - name: Test the CLI on Rust 1.100
+        shell: pwsh
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '98945363f44ad827d6deaf5347c38b0f8f602db1') { throw 'Checkout mismatch' }
+          $toolchain = "1.100.0-x86_64-pc-windows-$env:ABI"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:ABI -eq 'msvc') {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          } else {
+            $bin = @('C:\msys64\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\mingw64\bin') | Where-Object { (Test-Path "$_\g++.exe") -and (Test-Path "$_\libstdc++-6.dll") } | Select-Object -First 1
+            if (-not $bin) { throw 'Missing MinGW C++ runtime' }
+            $env:PATH = "$bin;$env:PATH"
+            $env:CC = "$bin\gcc.exe"
+            $env:CXX = "$bin\g++.exe"
+            $env:RUSTFLAGS = '-C link-arg=-luuid'
+            where.exe gcc
+          }
+          rustup run $toolchain rustc -Vv
+          rustup run $toolchain cargo test --locked -p larp --bin larp ziplogs::
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup run $toolchain cargo test --locked -p larp --bin larp
