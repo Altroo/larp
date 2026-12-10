@@ -21,7 +21,7 @@ def invoke(script, *arguments, **kwargs):
     )
 
 
-def run_case(folder, source, package_name, game_name, bomless, expected_failure, with_override):
+def run_case(folder, source, package_name, game_name, bomless, expected_failure, with_override, relative_log):
     package = folder / package_name
     game = folder / game_name
     shutil.copytree(source, package)
@@ -52,13 +52,16 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     log_file.parent.mkdir()
     if with_override:
         log_file.write_bytes(b"old log")
-    if with_override:
+        log_setting = "'logs\\custom.log'" if relative_log else "Join-Path $logs 'custom.log'"
         (package / "user.ps1").write_text(
-            "$env:PROBE_OVERRIDE = 'yes'\n$log = Join-Path $logs 'custom.log'\n", "ascii")
+            f"$env:PROBE_OVERRIDE = 'yes'\n$log = {log_setting}\n", "ascii")
     result_file = folder / "result.txt"
-    result = invoke(package / "bin/launch.ps1", "-SeriesS",
-                    env={**os.environ, "PROBE_OVERRIDE": "", "PROBE_RESULT": str(result_file)})
-    if result.returncode:
+    stream_check = with_override and relative_log and "[1]" in package_name
+    result = invoke(package / "bin/launch.ps1", "-SeriesS", env={
+        **os.environ, "PROBE_OVERRIDE": "", "PROBE_RESULT": str(result_file),
+        "PROBE_LIVE_LOG": str(log_file) if stream_check else "",
+    })
+    if result.returncode != (23 if stream_check else 0):
         messages = {"game-dir": b"no game at", "package": b"no game-dir.txt"}
         if expected_failure in messages and messages[expected_failure] in result.stdout:
             assert not result_file.exists()
@@ -76,8 +79,8 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     assert observed == expected, (observed, expected)
     for name in ("cache", "data"):
         assert (package / name).is_dir()
-    log = log_file.read_bytes().splitlines()
-    assert log == [b"stdout marker", b"stderr marker"], log
+    extra = ("水" * 65536 + "\r\n").encode() if stream_check else b""
+    assert log_file.read_bytes() == b"stdout marker\r\n" + extra + b"stderr marker\r\n" + extra
     assert not Path(str(log_file) + ".err").exists()
     if decoy_log:
         assert decoy_log.read_bytes() == b"neighbor"
@@ -125,7 +128,8 @@ def main(archive):
                 folder.mkdir(parents=True)
                 print(f"{stage} {label}", flush=True)
                 run_case(folder, source, package_name, game_name, bomless,
-                         failure if stage == "stock" else None, with_override=label != "package-brackets")
+                         failure if stage == "stock" else None, with_override=label != "package-brackets",
+                         relative_log=label in ("plain", "both-brackets-configure"))
 
 
 if __name__ == "__main__":

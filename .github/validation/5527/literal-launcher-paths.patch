@@ -37,20 +37,42 @@
 -Set-Location $here
 +Set-Location -LiteralPath $here
 
-@@ -107,7 +107,13 @@
+@@ -107,9 +107,31 @@
  Write-Host "log:  $log"
 -$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
 -    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-+# Start-Process resolves wildcard paths even for redirection. Both escaped names must exist.
-+foreach ($path in @($log, "$log.err")) {
-+    [IO.File]::Open($path, 'OpenOrCreate', 'Write').Dispose()
-+}
-+$stdoutPath = [Management.Automation.WildcardPattern]::Escape($log)
-+$stderrPath = [Management.Automation.WildcardPattern]::Escape("$log.err")
-+$p = Start-Process -WorkingDirectory '.' -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
-+    -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
- $null = $p.Handle
- $p.WaitForExit()
+-$null = $p.Handle
+-$p.WaitForExit()
 -Get-Content "$log.err" | Add-Content $log
-+Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log
++# Start-Process treats redirect paths as wildcards. Stream both pipes to literal files.
++$start = [Diagnostics.ProcessStartInfo]::new()
++$start.FileName = Join-Path $bin 'larp.exe'
++$start.Arguments = $args_ -join ' '
++$start.WorkingDirectory = $here
++$start.UseShellExecute = $false
++$start.RedirectStandardOutput = $true
++$start.RedirectStandardError = $true
++$log = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($log)
++$stdout = $stderr = $p = $null
++try {
++    # Keep short writes visible to readers while the game is running.
++    $stdout = [IO.FileStream]::new($log, 'Create', 'Write', 'Read', 1)
++    $stderr = [IO.FileStream]::new("$log.err", 'Create', 'ReadWrite', 'Read', 1)
++    $p = [Diagnostics.Process]::Start($start)
++    $outCopy = $p.StandardOutput.BaseStream.CopyToAsync($stdout)
++    $errCopy = $p.StandardError.BaseStream.CopyToAsync($stderr)
++    $p.WaitForExit()
++    [Threading.Tasks.Task]::WaitAll(@($outCopy, $errCopy))
++    $exitCode = $p.ExitCode
++    $stderr.Position = 0
++    $stderr.CopyTo($stdout)
++} finally {
++    if ($p) { $p.Dispose() }
++    if ($stderr) { $stderr.Dispose() }
++    if ($stdout) { $stdout.Dispose() }
++}
  Remove-Item -LiteralPath "$log.err"
+-Write-Host "exit $($p.ExitCode)"
+-exit $p.ExitCode
++Write-Host "exit $exitCode"
++exit $exitCode
