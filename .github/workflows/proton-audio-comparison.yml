@@ -1,0 +1,43 @@
+name: Proton rc.3 audio comparison
+on:
+  push:
+    branches: [ci/3858-proton-rc3-audio]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-2022
+    timeout-minutes: 50
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      AUDIO_SOURCE: aedcf807cdd1d71de592ea250bcb767d41b844e6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: aedcf807cdd1d71de592ea250bcb767d41b844e6
+          persist-credentials: false
+      - name: Verify the Linux release source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$AUDIO_SOURCE"
+          rustc -vV
+      - name: Run the Opus decoder tests
+        run: cargo test --locked -p larp-hle --lib modules::apu::tests
+      - name: Run the DSP convolution tests
+        run: cargo test --locked -p larp-hle --lib modules::dsp::tests
+      - name: Test the workspace
+        run: cargo test --locked --workspace
+      - name: Verify diagnostics
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Build the release target used by linux/build.sh
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - name: Smoke-test the CLI and report the executable hash
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/larp.exe'
+          & $exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 $exe | Format-List Hash, Path
