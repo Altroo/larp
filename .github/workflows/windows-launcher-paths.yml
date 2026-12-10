@@ -1,13 +1,13 @@
-name: Packaged launcher paths
+name: Packaged launcher config
 on:
   push:
-    branches: [ci/5527-literal-launcher-paths]
+    branches: [ci/5527-stock-config]
 
 permissions:
   contents: read
 
 jobs:
-  paths:
+  config:
     if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
     runs-on: windows-2022
     timeout-minutes: 8
@@ -21,4 +21,4 @@ jobs:
           $archive = Join-Path $env:RUNNER_TEMP 'windows-update.zip'
           curl.exe --fail --location --retry 3 --output $archive 'https://github.com/larpcity/larp/releases/download/v1.3.1-rc.3/larp-v1.3.1-rc.3-windows-UPDATE.zip'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -X utf8 .github/validation/5527/check_paths.py $archive
+          python -X utf8 .github/validation/5527/check_config.py $archive
