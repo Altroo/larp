@@ -1,0 +1,32 @@
+name: Compare Windows adapter identities
+on:
+  push:
+    branches: [ci/5390-adapter-type]
+permissions:
+  contents: read
+
+jobs:
+  adapter-type:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and run the read-only comparison
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cd /d "%RUNNER_TEMP%"
+          cl /nologo /EHsc /W4 /std:c++17 /Fe:adapter-type.exe "%GITHUB_WORKSPACE%\.github\validation\5390\adapter-type.cpp" dxgi.lib gdi32.lib
+          if errorlevel 1 exit /b 1
+          adapter-type.exe
+          if errorlevel 1 exit /b 1
+          certutil -hashfile adapter-type.exe SHA256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-adapter-type-x64
+          path: ${{ runner.temp }}/adapter-type.exe
+          if-no-files-found: error
