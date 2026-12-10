@@ -16,8 +16,8 @@ jobs:
       run:
         shell: bash
     env:
-      ORIGINAL: 149aec6c912ccc04852fb981b90e173e8ce3f9f8
-      CANDIDATE: f9ff57bf5eb7987ca56891f3eb036aa33e1d91a4
+      ORIGINAL: 54ce8df3812bcefceee98057351374e81d2f6eb1
+      CANDIDATE: be6e8617d746e0f17af7a8b79b3d91c27787fae7
     steps:
       - uses: actions/checkout@v4
         with:
