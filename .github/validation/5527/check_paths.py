@@ -47,8 +47,13 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
         assert selector.read_text("utf-8-sig").strip() == str(game)
 
     (package / "options.ini").write_text("frame_rate=40\nstream_budget=1729\n", "ascii")
+    log_name = "custom.log" if with_override else "play.log"
+    log_file = package / "logs" / log_name
+    log_file.parent.mkdir()
+    log_file.write_bytes(b"old log")
     if with_override:
-        (package / "user.ps1").write_text("$env:PROBE_OVERRIDE = 'yes'\n", "ascii")
+        (package / "user.ps1").write_text(
+            "$env:PROBE_OVERRIDE = 'yes'\n$log = Join-Path $logs 'custom.log'\n", "ascii")
     result_file = folder / "result.txt"
     result = invoke(package / "bin/launch.ps1", "-SeriesS",
                     env={**os.environ, "PROBE_OVERRIDE": "", "PROBE_RESULT": str(result_file)})
@@ -70,9 +75,9 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     assert observed == expected, (observed, expected)
     for name in ("cache", "data"):
         assert (package / name).is_dir()
-    log = (package / "logs/play.log").read_bytes().splitlines()
+    log = log_file.read_bytes().splitlines()
     assert log == [b"stdout marker", b"stderr marker"], log
-    assert not (package / "logs/play.log.err").exists()
+    assert not Path(str(log_file) + ".err").exists()
     if decoy_log:
         assert decoy_log.read_bytes() == b"neighbor"
     print("passed: exact child arguments, settings, working directory, cache, data and log")
