@@ -111,6 +111,30 @@ mod tests {
         assert_eq!(path(true, true, Path::new("larp.exe")), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_active_play_log_can_be_read_but_cannot_be_truncated() {
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!("larp-active-log-{}", std::process::id()));
+        let log = root.join("play.log");
+        let mut active = create(&log).unwrap();
+        active.write_all(b"first line\n").unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"first line\n");
+
+        let second_error = create(&log).err().and_then(|err| err.raw_os_error());
+        active.write_all(b"last line\n").unwrap();
+        drop(active);
+        let contents = std::fs::read(&log).unwrap();
+        drop(create(&log).unwrap());
+        let next_run = std::fs::read(&log).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(contents, b"first line\nlast line\n");
+        assert_eq!(second_error, Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32));
+        assert!(next_run.is_empty());
+    }
+
     #[test]
     fn the_log_file_makes_its_folder_and_replaces_an_earlier_run() {
         let root = std::env::temp_dir().join(format!("larp-own-log-{}", std::process::id()));
