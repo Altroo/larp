@@ -15,29 +15,40 @@
  Write-Host "game folder: $GameDir"
 --- a/bin/launch.ps1
 +++ b/bin/launch.ps1
-@@ -14,6 +14,6 @@
+@@ -14,6 +14,16 @@
  $gameFile = Join-Path $here 'game-dir.txt'
 -if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
 -$gameDir = (Get-Content $gameFile -TotalCount 1).Trim()
-+if (-not (Test-Path -LiteralPath $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
-+$gameDir = (Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1).Trim()
- $title = Join-Path $gameDir 'game_scarlett_master.exe'
+-$title = Join-Path $gameDir 'game_scarlett_master.exe'
 -if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
-+if (-not (Test-Path -LiteralPath $title)) { throw "no game at ${title}: run configure.cmd again" }
++if (-not (Test-Path -LiteralPath $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
++# Prefer the picker's UTF-8. Older hand-written files may use the system code page.
++$title = $null
++foreach ($encoding in @([Text.UTF8Encoding]::new($false, $true), [Text.Encoding]::Default)) {
++    $reader = [IO.StreamReader]::new($gameFile, $encoding, $true)
++    try { $line = $reader.ReadLine() }
++    catch [Text.DecoderFallbackException] { continue }
++    finally { $reader.Dispose() }
++    if ([string]::IsNullOrWhiteSpace($line)) { break }
++    $gameDir = $line.Trim()
++    $candidate = Join-Path $gameDir 'game_scarlett_master.exe'
++    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $title = $candidate; break }
++}
++if (-not $title) { throw "no game found using ${gameFile}: run configure.cmd again" }
 
-@@ -22,4 +22,4 @@
+@@ -22,4 +32,4 @@
  $opt = @{ frame_rate = '60'; stream_budget = 'default' }
 -if (Test-Path $ini) {
 -    foreach ($line in Get-Content $ini) {
 +if (Test-Path -LiteralPath $ini) {
 +    foreach ($line in Get-Content -LiteralPath $ini) {
          $t = ($line -replace '[;#].*$', '').Trim()
-@@ -56,3 +56,3 @@
+@@ -56,3 +66,3 @@
  $log = Join-Path $logs 'play.log'
 -Set-Location $here
 +Set-Location -LiteralPath $here
 
-@@ -107,9 +107,39 @@
+@@ -107,9 +117,39 @@
  Write-Host "log:  $log"
 -$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
 -    -RedirectStandardOutput $log -RedirectStandardError "$log.err"

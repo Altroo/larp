@@ -21,7 +21,7 @@ def invoke(script, *arguments, **kwargs):
     )
 
 
-def run_case(folder, source, package_name, game_name, bomless, expected_failure, with_override, relative_log):
+def run_case(folder, source, package_name, game_name, selector_encoding, expected_failure, with_override, relative_log):
     package = folder / package_name
     game = folder / game_name
     shutil.copytree(source, package)
@@ -35,8 +35,14 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
         decoy_log = decoy / "logs/play.log"
         decoy_log.write_bytes(b"neighbor")
     selector = package / "game-dir.txt"
-    if bomless:
-        selector.write_bytes(str(game).encode("utf-8"))
+    if selector_encoding:
+        raw = str(game).encode(selector_encoding)
+        selector.write_bytes(raw)
+        if folder.name == "ansi-selector":
+            lossy = Path(raw.decode("utf-8", "replace"))
+            if lossy != game:
+                lossy.mkdir()
+                (lossy / title.name).touch()
     else:
         result = invoke(package / "bin/configure.ps1", "-GameDir", str(game))
         if result.returncode:
@@ -120,24 +126,30 @@ def main(archive):
                         HERE / "LauncherProbe.cs"], check=True)
 
         cases = [
-            ("plain", "Larp folder", "Game folder", False, None),
-            ("unicode-configure", "Larp folder", "遊戲 é", False, None),
-            ("unicode-bomless", "Larp folder", "遊戲 é", True, "game-dir" if codepage != 65001 else None),
-            ("game-brackets-configure", "Larp folder", "Game [1]", False, "configure"),
-            ("game-brackets-launch", "Larp folder", "Game [1]", True, "game-dir"),
-            ("package-brackets", "Larp [1]", "Game folder", True, "package"),
+            ("plain", "Larp folder", "Game folder", None, None),
+            ("unicode-configure", "Larp folder", "遊戲 é", None, None),
+            ("unicode-bomless", "Larp folder", "遊戲 é", "utf-8", "game-dir" if codepage != 65001 else None),
+            ("ansi-selector", "Larp folder", "Game café", "mbcs", None),
+            ("utf16-selector", "Larp folder", "遊戲 é", "utf-16", None),
+            ("game-brackets-configure", "Larp folder", "Game [1]", None, "configure"),
+            ("game-brackets-launch", "Larp folder", "Game [1]", "utf-8", "game-dir"),
+            ("package-brackets", "Larp [1]", "Game folder", "utf-8", "package"),
         ]
+        if codepage == 1252:
+            # These ANSI bytes are also valid UTF-8. Only the ANSI folder has a title.
+            ambiguous = "Game " + "é".encode("utf-8").decode("cp1252")
+            cases.append(("ansi-valid-utf8", "Larp folder", ambiguous, "mbcs", None))
         for stage in ("stock", "patched"):
             if stage == "patched":
                 subprocess.run(["git", "apply", "--no-index", HERE / "literal-launcher-paths.patch"],
                                cwd=source, check=True)
-                cases.append(("both-brackets-configure", "Larp [1]", "遊戲 [1]", False, None))
-                cases.append(("locked-log", "Larp folder", "Game folder", False, None))
-            for label, package_name, game_name, bomless, failure in cases:
+                cases.append(("both-brackets-configure", "Larp [1]", "遊戲 [1]", None, None))
+                cases.append(("locked-log", "Larp folder", "Game folder", None, None))
+            for label, package_name, game_name, selector_encoding, failure in cases:
                 folder = root / stage / label
                 folder.mkdir(parents=True)
                 print(f"{stage} {label}", flush=True)
-                run_case(folder, source, package_name, game_name, bomless,
+                run_case(folder, source, package_name, game_name, selector_encoding,
                          failure if stage == "stock" else None, with_override=label != "package-brackets",
                          relative_log=label in ("plain", "both-brackets-configure"))
 
