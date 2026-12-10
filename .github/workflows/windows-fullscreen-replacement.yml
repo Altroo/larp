@@ -1,0 +1,60 @@
+name: Windows fullscreen replacement checks
+on:
+  push:
+    branches: [ci/4823-borderless-windows]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [msvc, gnu]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 3764e68fafa83c685d51b37b912bb44fd39035b8
+          persist-credentials: false
+      - name: Verify source and run contributor checks
+        shell: pwsh
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '3764e68fafa83c685d51b37b912bb44fd39035b8') { throw 'Unexpected checkout' }
+          $toolchain = "1.100.0-x86_64-pc-windows-$env:ABI"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:RUSTUP_TOOLCHAIN = $toolchain
+          if ($env:ABI -eq 'msvc') {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          } else {
+            $bin = @('C:\msys64\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\mingw64\bin') | Where-Object { (Test-Path "$_\g++.exe") -and (Test-Path "$_\libstdc++-6.dll") } | Select-Object -First 1
+            if (-not $bin) { throw 'Missing MinGW C++ runtime' }
+            $env:PATH = "$bin;$env:PATH"
+            $env:CC = "$bin\gcc.exe"
+            $env:CXX = "$bin\g++.exe"
+            $env:RUSTFLAGS = '-C link-arg=-luuid'
+          }
+          rustc -Vv
+          cargo test --locked -p larp-gpu --lib host::alt_enter_tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:ABI -eq 'msvc') {
+            cargo test --locked --workspace
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo check --locked --workspace --features diagnostics
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo test --locked -p larp-shader --features diagnostics
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo build --locked --release -p larp
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
