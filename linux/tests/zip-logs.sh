@@ -4,7 +4,8 @@ set -euo pipefail
 
 linux_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+prefix="$(mktemp -d /tmp/larp-zip-prefix.XXXXXX)"
+trap 'rm -rf "$work" "$prefix"' EXIT
 package="$work/test package"
 mkdir -p "$package/linux" "$package/bin" "$work/proton" "$work/helpers" "$work/session logs"
 cp "$linux_dir/"{common,run}.sh "$package/linux/"
@@ -42,3 +43,33 @@ export LARP_LINUX_LOG="$work/no-play.log" LARP_DATA_DIR='D:\existing title data'
 bash "$package/linux/run.sh" --zip-logs
 diff -u <(printf '%s\n' "$package/bin/larp.exe" zip-logs "$LARP_DATA_DIR" "$PROTONPATH") "$TRACE"
 test ! -e "$LARP_LINUX_LOG"
+test "$(cat "$TRACE.mounts")" = "$(larp_collect_pv_paths "$package" "$LARP_LINUX_DATA" "$WINEPREFIX")"
+
+if [[ "$work" == /mnt/* ]]; then
+  # The game mounts its cache. A separate zip-logs run needs only the title data inside it.
+  title_data="$LARP_LINUX_CACHE/custom title data"
+  mkdir -p "$title_data"
+  export LARP_DATA_DIR="$(larp_to_wine_path "$title_data")"
+  bash "$package/linux/run.sh" --zip-logs
+  mounts=":$(cat "$TRACE.mounts"):"
+  [[ "$mounts" == *":$title_data:"* && "$mounts" != *":$LARP_LINUX_CACHE:"* ]]
+
+  # The launcher's default data child may itself be a link to another mount.
+  export LARP_LINUX_DATA="$prefix/launcher"
+  mkdir -p "$LARP_LINUX_DATA"
+  ln -s "$title_data" "$LARP_LINUX_DATA/data"
+  unset LARP_DATA_DIR
+  bash "$package/linux/run.sh" --zip-logs
+  [[ ":$(cat "$TRACE.mounts"):" == *":$title_data:"* ]]
+
+  # A prefix can map a different drive to the same host volume.
+  export WINEPREFIX="$prefix" LARP_DATA_DIR='D:\..\custom title data'
+  mkdir -p "$WINEPREFIX/pfx/dosdevices"
+  ln -s "$LARP_LINUX_CACHE" "$WINEPREFIX/pfx/dosdevices/d:"
+  bash "$package/linux/run.sh" --zip-logs
+  mounts=":$(cat "$TRACE.mounts"):"
+  [[ "$mounts" == *":$title_data:"* && "$mounts" != *":$LARP_LINUX_CACHE:"* ]]
+  export LARP_DATA_DIR='E:\custom title data'
+  bash "$package/linux/run.sh" --zip-logs
+  test "$(cat "$TRACE.mounts")" = "$(larp_collect_pv_paths "$package" "$LARP_LINUX_DATA" "$WINEPREFIX")"
+fi

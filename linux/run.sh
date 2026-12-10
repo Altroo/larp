@@ -158,7 +158,8 @@ if [[ "$ZIP_LOGS" -eq 1 ]]; then
   else
     printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$LARP_LINUX_LOG" >&2
   fi
-  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$WINEPREFIX" "${log_mount[@]}")"
+  data_mount="$(larp_wine_dir_on_host "$LARP_DATA_DIR" "$WINEPREFIX")"
+  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$WINEPREFIX" "$data_mount" "${log_mount[@]}")"
   if [[ -n "$PV_RW" ]]; then
     export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
   fi
