@@ -290,3 +290,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_process_keeps_stdout_and_tracing() {
+    use std::{env, fs, io::IsTerminal, os::windows::io::AsRawHandle, process::Command};
+    use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+
+    const PROBE: &str = "own-log-probe.exe";
+    const STDOUT: &str = "own-log stdout marker";
+    const TRACE: &str = "own-log tracing marker";
+    let exe = env::current_exe().unwrap();
+    if exe.file_name() == Some(std::ffi::OsStr::new(PROBE)) {
+        let console;
+        if env::var_os("OWN_LOG_CONSOLE_PROBE").is_some() {
+            // SAFETY: the probe detaches only itself before creating its own console.
+            unsafe {
+                FreeConsole();
+                assert_ne!(AllocConsole(), 0);
+            }
+            console = fs::OpenOptions::new().read(true).write(true).open("CONOUT$").unwrap();
+            for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: the console file stays open through the calls to keep and the writers.
+                assert_ne!(unsafe { SetStdHandle(stream, console.as_raw_handle()) }, 0);
+            }
+            assert!(std::io::stdout().is_terminal() && std::io::stderr().is_terminal());
+        }
+        keep();
+        larp_core::logging::init();
+        println!("{STDOUT}");
+        tracing::warn!("{TRACE}");
+        return;
+    }
+
+    struct Package(PathBuf);
+    impl Drop for Package {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = env::temp_dir().join(format!("larp-process-log-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let package = Package(root);
+    let bin = package.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let probe = bin.join(PROBE);
+    fs::copy(exe, &probe).unwrap();
+    let log = package.0.join("logs/play.log");
+    let mut child = Command::new(probe);
+    child.args(["--exact", "own_log::windows_process_keeps_stdout_and_tracing", "--nocapture"]);
+    child.env("LARP_LOG", "warn");
+    child.env("OWN_LOG_CONSOLE_PROBE", "1");
+    let direct = child.output().unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    let kept = fs::read_to_string(&log).unwrap();
+    assert!(kept.contains(STDOUT) && kept.contains(TRACE), "{kept}");
+
+    // Command::output gives this child separate stdout and stderr pipes.
+    child.env_remove("OWN_LOG_CONSOLE_PROBE");
+    let redirected = child.output().unwrap();
+    assert!(redirected.status.success(), "{redirected:?}");
+    assert!(String::from_utf8_lossy(&redirected.stdout).contains(STDOUT));
+    assert!(String::from_utf8_lossy(&redirected.stderr).contains(TRACE));
+    assert_eq!(fs::read_to_string(log).unwrap(), kept);
+}
