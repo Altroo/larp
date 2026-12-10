@@ -1728,18 +1728,6 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
-    /// Untouched pre-reset slots skipped because their watched range overlapped
-    /// a GPU-owned (`taken`) buffer with no registered buffer covering it
-    /// (#3064). Stored outside `slots` so the skip persists across full
-    /// `all`-passes until the title actively writes the slot again.
-    /// Slots skipped because their pre-reset watched range overlapped a
-    /// GPU-taken buffer without a registered buffer covering that range.
-    /// Stores the watched `(start, end)` range so subsequent full `all`-passes
-    /// keep skipping while the range is still taken and unregistered, yet
-    /// automatically resume mirroring if the taken buffer is released
-    /// (`regions::untake`), a buffer registers over that range, or the title
-    /// actively rewrites the slot.
-    stale_taken_skipped: std::collections::HashMap<u32, (u64, u64)>,
 }
 
 impl<T> Default for Picks<T> {
@@ -1756,7 +1744,6 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
-            stale_taken_skipped: Default::default(),
         }
     }
 }
@@ -1791,45 +1778,10 @@ fn should_skip_stale_taken_slot(
     touches_taken() && !has_registered()
 }
 
-/// Evaluates and persists the stale-taken skip mark (alongside its watched
-/// range) in `skipped` so an untouched pre-reset slot remains skipped across
-/// subsequent full `all`-passes while its watched range still overlaps a taken
-/// buffer with no registered buffer, and clears automatically if the title
-/// rewrites `index`, the taken buffer is released (`regions::untake`), or a
-/// buffer registers over that range.
-fn resolve_stale_taken_skip(
-    skipped: &mut std::collections::HashMap<u32, (u64, u64)>,
-    index: u32,
-    was_written: bool,
-    prev_watch: Option<(u64, u64)>,
-    touches_taken: impl FnOnce(u64, u64) -> bool,
-    has_registered: impl FnOnce(u64, u64) -> bool,
-) -> bool {
-    if was_written {
-        skipped.remove(&index);
-        return false;
-    }
-    let Some(watch) = prev_watch.or_else(|| skipped.get(&index).copied()) else {
-        return false;
-    };
-    if should_skip_stale_taken_slot(
-        false,
-        watch,
-        || touches_taken(watch.0, watch.1),
-        || has_registered(watch.0, watch.1),
-    ) {
-        skipped.insert(index, watch);
-        true
-    } else {
-        skipped.remove(&index);
-        false
-    }
-}
-
 #[cfg(test)]
 mod stale_taken_slot_tests {
-    use super::{resolve_stale_taken_skip, should_skip_stale_taken_slot};
-    use std::collections::HashMap;
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+    use std::sync::Arc;
 
     #[test]
     fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
@@ -1879,62 +1831,66 @@ mod stale_taken_slot_tests {
     }
 
     #[test]
-    fn skipped_slot_persists_across_full_all_pass_until_rewritten() {
-        let mut skipped = HashMap::new();
-        let slot = 42u32;
-
-        // Pass 1 (after reset): slot is untouched, watched range overlaps taken without registered buffer -> skipped & marked with range.
-        assert!(resolve_stale_taken_skip(
-            &mut skipped,
-            slot,
-            false,
-            Some((0x1000, 0x2000)),
-            |a, b| (a, b) == (0x1000, 0x2000),
-            |_, _| false,
-        ));
-        assert_eq!(skipped.get(&slot), Some(&(0x1000, 0x2000)));
-
-        // Pass 2 (full `all`-pass after `picks.update(slot, None)` dropped it from `picks.slots`, so `prev_watch == None`):
-        // rechecks stored range -> still taken and unregistered -> stays skipped.
-        assert!(resolve_stale_taken_skip(
-            &mut skipped,
-            slot,
-            false,
-            None,
-            |a, b| (a, b) == (0x1000, 0x2000),
-            |_, _| false,
-        ));
-        assert_eq!(skipped.get(&slot), Some(&(0x1000, 0x2000)));
-
-        // Pass 3 (title actively rewrites `slot`): mark clears and slot mirrors normally.
-        assert!(!resolve_stale_taken_skip(
-            &mut skipped,
-            slot,
-            true,
-            None,
-            |_, _| unreachable!(),
-            |_, _| unreachable!(),
-        ));
-        assert!(!skipped.contains_key(&slot));
+    fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
+        let mut picks = Picks::<u32>::default();
+        let watch = (0x3000, 0x4000);
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        assert_eq!(picks.published_spans().len(), 1);
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
+            assert!(picks.published_spans().is_empty());
+            assert_eq!(picks.views, 0);
+            assert_eq!(picks.slots[&7].watch, watch);
+        }
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
     }
 
     #[test]
-    fn skipped_slot_clears_when_taken_released_or_buffer_registered_without_rewrite() {
-        let mut skipped = HashMap::new();
-        let slot_a = 10u32;
-        let slot_b = 11u32;
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.contains(&(4, 7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.update(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
 
-        // Both slots start skipped after reset.
-        assert!(resolve_stale_taken_skip(&mut skipped, slot_a, false, Some((0x3000, 0x4000)), |_, _| true, |_, _| false));
-        assert!(resolve_stale_taken_skip(&mut skipped, slot_b, false, Some((0x5000, 0x6000)), |_, _| true, |_, _| false));
-
-        // Taken buffer released (`regions::untake`) without descriptor rewrite -> clears & mirrors again.
-        assert!(!resolve_stale_taken_skip(&mut skipped, slot_a, false, None, |_, _| false, |_, _| unreachable!()));
-        assert!(!skipped.contains_key(&slot_a));
-
-        // Registered buffer covers range without descriptor rewrite -> clears & mirrors again.
-        assert!(!resolve_stale_taken_skip(&mut skipped, slot_b, false, None, |_, _| true, |_, _| true));
-        assert!(!skipped.contains_key(&slot_b));
+    #[test]
+    fn released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass() {
+        // The shadow table row can already be gone when the title releases the ownership range.
+        let start = 0x5771_0000_2000usize;
+        let watch = (start as u64 - 16, start as u64 + 32);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        assert!(crate::regions::take(start, 16));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        assert!(picks.defer_taken(
+            7,
+            false,
+            taken,
+            |from, to| crate::shadow::has_registered(from, to - from),
+            || unreachable!(),
+        ));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, changes);
+        assert_eq!(slots, [7]);
+        for slot in slots {
+            if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
+                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+            }
+        }
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((*spans[0].0, spans[0].1, spans[0].2), (2, watch.0, watch.1));
     }
 }
 
@@ -1976,6 +1932,44 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -4212,14 +4206,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4280,20 +4267,21 @@ impl State {
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let was_written = written_slots.binary_search(&index).is_ok();
-            let prev_watch = picks.slots.get(&index).map(|p| p.watch);
-            let skip_stale_taken = resolve_stale_taken_skip(
-                &mut picks.stale_taken_skipped,
+            if picks.defer_taken(
                 index,
                 was_written,
-                prev_watch,
-                |from, to| crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize),
-                |from, to| crate::shadow::has_registered(from, to.saturating_sub(from)),
-            );
-            let view = if skip_stale_taken {
-                None
-            } else {
-                handle.and_then(|handle| host.mirror(index, handle, true))
-            };
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::has_registered(from, to - from),
+                || {
+                    matches!(
+                        handle.and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            ) {
+                continue;
+            }
+            let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4327,8 +4315,7 @@ impl State {
                 _ => None,
             };
             #[cfg(feature = "diagnostics")]
-            if !skip_stale_taken
-                && let Some((written, seq_then, ended_then)) = swept
+            if let Some((written, seq_then, ended_then)) = swept
                 && let before = picks.slots.get(&index)
                 && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
