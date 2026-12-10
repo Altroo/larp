@@ -11,9 +11,9 @@ jobs:
   crash-guide:
     if: github.repository == 'Altroo/larp'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
-      SOURCE_SHA: a57ad908da7cd08d4f15aa13af6ac5cf2529286d
+      SOURCE_SHA: 341c55ebc702cc022da010b39b2e651fc78eee0e
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -28,3 +28,9 @@ jobs:
           cargo test --locked -p larp-loader --lib hooks::tests:: | tee "$RUNNER_TEMP/loader-tests.txt"
           grep -F 'test hooks::tests::the_table_and_the_troubleshooting_page_name_the_same_addresses ... ok' "$RUNNER_TEMP/loader-tests.txt"
           grep -F '4 passed; 0 failed' "$RUNNER_TEMP/loader-tests.txt"
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+      - name: Check diagnostics
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Build release binary
+        run: cargo build --locked --release -p larp
