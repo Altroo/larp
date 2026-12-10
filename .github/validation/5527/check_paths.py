@@ -53,14 +53,22 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     if with_override:
         log_file.write_bytes(b"old log")
         log_setting = "'logs\\custom.log'" if relative_log else "Join-Path $logs 'custom.log'"
+        bin_setting = "$bin = '.\\bin'\n" if relative_log else ""
         (package / "user.ps1").write_text(
-            f"$env:PROBE_OVERRIDE = 'yes'\n$log = {log_setting}\n", "ascii")
+            f"$env:PROBE_OVERRIDE = 'yes'\n$log = {log_setting}\n{bin_setting}", "ascii")
     result_file = folder / "result.txt"
     stream_check = with_override and relative_log and "[1]" in package_name
+    locked_log = folder.name == "locked-log"
     result = invoke(package / "bin/launch.ps1", "-SeriesS", env={
         **os.environ, "PROBE_OVERRIDE": "", "PROBE_RESULT": str(result_file),
         "PROBE_LIVE_LOG": str(log_file) if stream_check else "",
+        "PROBE_LOCK_LOG": str(log_file) if locked_log else "",
     })
+    if locked_log:
+        assert result.returncode != 0 and b"GetResult" in result.stdout, result.stdout
+        assert result_file.exists()
+        print("passed: surfaced a failed log write with the child still producing output")
+        return
     if result.returncode != (23 if stream_check else 0):
         messages = {"game-dir": b"no game at", "package": b"no game-dir.txt"}
         if expected_failure in messages and messages[expected_failure] in result.stdout:
@@ -80,7 +88,8 @@ def run_case(folder, source, package_name, game_name, bomless, expected_failure,
     for name in ("cache", "data"):
         assert (package / name).is_dir()
     extra = ("水" * 65536 + "\r\n").encode() if stream_check else b""
-    assert log_file.read_bytes() == b"stdout marker\r\n" + extra + b"stderr marker\r\n" + extra
+    tail = b"replacement output\r\n" if stream_check else b""
+    assert log_file.read_bytes() == b"stdout marker\r\n" + extra + b"stderr marker\r\n" + extra + tail
     assert not Path(str(log_file) + ".err").exists()
     if decoy_log:
         assert decoy_log.read_bytes() == b"neighbor"
@@ -123,6 +132,7 @@ def main(archive):
                 subprocess.run(["git", "apply", "--no-index", HERE / "literal-launcher-paths.patch"],
                                cwd=source, check=True)
                 cases.append(("both-brackets-configure", "Larp [1]", "遊戲 [1]", False, None))
+                cases.append(("locked-log", "Larp folder", "Game folder", False, None))
             for label, package_name, game_name, bomless, failure in cases:
                 folder = root / stage / label
                 folder.mkdir(parents=True)

@@ -37,7 +37,7 @@
 -Set-Location $here
 +Set-Location -LiteralPath $here
 
-@@ -107,9 +107,31 @@
+@@ -107,9 +107,39 @@
  Write-Host "log:  $log"
 -$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
 -    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -46,7 +46,7 @@
 -Get-Content "$log.err" | Add-Content $log
 +# Start-Process treats redirect paths as wildcards. Stream both pipes to literal files.
 +$start = [Diagnostics.ProcessStartInfo]::new()
-+$start.FileName = Join-Path $bin 'larp.exe'
++$start.FileName = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $bin 'larp.exe'))
 +$start.Arguments = $args_ -join ' '
 +$start.WorkingDirectory = $here
 +$start.UseShellExecute = $false
@@ -61,13 +61,21 @@
 +    $p = [Diagnostics.Process]::Start($start)
 +    $outCopy = $p.StandardOutput.BaseStream.CopyToAsync($stdout)
 +    $errCopy = $p.StandardError.BaseStream.CopyToAsync($stderr)
++    # Observe either write failure before the child can block on the corresponding full pipe.
++    $copies = [Threading.Tasks.Task[]]@($outCopy, $errCopy)
++    $first = [Threading.Tasks.Task]::WaitAny($copies)
++    $null = $copies[$first].GetAwaiter().GetResult()
++    $null = $copies[1 - $first].GetAwaiter().GetResult()
 +    $p.WaitForExit()
-+    [Threading.Tasks.Task]::WaitAll(@($outCopy, $errCopy))
 +    $exitCode = $p.ExitCode
 +    $stderr.Position = 0
 +    $stderr.CopyTo($stdout)
 +} finally {
-+    if ($p) { $p.Dispose() }
++    if ($p) {
++        $p.StandardOutput.Dispose()
++        $p.StandardError.Dispose()
++        $p.Dispose()
++    }
 +    if ($stderr) { $stderr.Dispose() }
 +    if ($stdout) { $stdout.Dispose() }
 +}

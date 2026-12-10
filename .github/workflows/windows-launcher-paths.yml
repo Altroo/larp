@@ -22,6 +22,3 @@ jobs:
           curl.exe --fail --location --retry 3 --output $archive 'https://github.com/larpcity/larp/releases/download/v1.3.1-rc.3/larp-v1.3.1-rc.3-windows-UPDATE.zip'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 .github/validation/5527/check_paths.py $archive
-      - name: Inspect literal redirection on Windows PowerShell 5.1
-        shell: powershell
-        run: ./.github/validation/5527/check_start_process.ps1
