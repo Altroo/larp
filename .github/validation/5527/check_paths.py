@@ -1,0 +1,117 @@
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+HERE = Path(__file__).resolve().parent
+RELEASE_SHA256 = "01b9da7003c82354dee938b3edbec9ad6e1632c2f68120f7875560330609f07c"
+
+
+def invoke(script, *arguments, **kwargs):
+    return subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+         "Bypass", "-File", str(script), *arguments],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        timeout=30, **kwargs,
+    )
+
+
+def run_case(folder, source, package_name, game_name, bomless, expected_failure, with_override):
+    package = folder / package_name
+    game = folder / game_name
+    shutil.copytree(source, package)
+    game.mkdir()
+    title = game / "game_scarlett_master.exe"
+    title.touch()
+    selector = package / "game-dir.txt"
+    if bomless:
+        selector.write_bytes(str(game).encode("utf-8"))
+    else:
+        result = invoke(package / "bin/configure.ps1", "-GameDir", str(game))
+        if result.returncode:
+            if expected_failure == "configure" and b"no game_scarlett_master.exe" in result.stdout:
+                print("reproduced: configure rejected the existing title")
+                return
+            raise RuntimeError(result.stdout.decode("ascii", "backslashreplace"))
+        assert selector.read_text("utf-8-sig").strip() == str(game)
+
+    (package / "options.ini").write_text("frame_rate=40\nstream_budget=1729\n", "ascii")
+    if with_override:
+        (package / "user.ps1").write_text("$env:PROBE_OVERRIDE = 'yes'\n", "ascii")
+    result_file = folder / "result.txt"
+    result = invoke(package / "bin/launch.ps1", "-SeriesS",
+                    env={**os.environ, "PROBE_OVERRIDE": "", "PROBE_RESULT": str(result_file)})
+    if result.returncode:
+        messages = {"game-dir": b"no game at", "package": b"no game-dir.txt"}
+        if expected_failure in messages and messages[expected_failure] in result.stdout:
+            assert not result_file.exists()
+            print(f"reproduced: launcher rejected the existing {expected_failure} path")
+            return
+        raise RuntimeError(result.stdout.decode("ascii", "backslashreplace"))
+    if expected_failure:
+        raise AssertionError("expected stock package to fail at " + expected_failure)
+    expected = [
+        "run", str(title), "--execute", "--console", "series-s", "--stream-budget", "1729",
+        "--", "-skipToIIS", str(package), "40", str(package / "cache"), str(package / "data"),
+        "yes" if with_override else "",
+    ]
+    observed = result_file.read_text("utf-8-sig").splitlines()
+    assert observed == expected, (observed, expected)
+    for name in ("cache", "data"):
+        assert (package / name).is_dir()
+    log = (package / "logs/play.log").read_bytes().splitlines()
+    assert log == [b"stdout marker", b"stderr marker"], log
+    assert not (package / "logs/play.log.err").exists()
+    print("passed: exact child arguments, settings, working directory, cache, data and log")
+
+
+def main(archive):
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == RELEASE_SHA256
+    version, encoding = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-Command",
+         "$PSVersionTable.PSVersion.ToString(); [Text.Encoding]::Default.CodePage"],
+        text=True,
+    ).splitlines()
+    codepage = int(encoding)
+    assert version.startswith("5.1."), version
+    print(f"Windows PowerShell {version}, system ANSI code page {codepage}", flush=True)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "source"
+        binary_dir = source / "bin"
+        binary_dir.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as zipped:
+            for name in ("configure.ps1", "launch.ps1"):
+                (binary_dir / name).write_bytes(zipped.read("Larp/bin/" + name))
+        csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([csc, "/nologo", "/out:" + str(binary_dir / "larp.exe"),
+                        HERE / "LauncherProbe.cs"], check=True)
+
+        cases = [
+            ("plain", "Larp folder", "Game folder", False, None),
+            ("unicode-configure", "Larp folder", "遊戲 é", False, None),
+            ("unicode-bomless", "Larp folder", "遊戲 é", True, "game-dir" if codepage != 65001 else None),
+            ("game-brackets-configure", "Larp folder", "Game [1]", False, "configure"),
+            ("game-brackets-launch", "Larp folder", "Game [1]", True, "game-dir"),
+            ("package-brackets", "Larp [1]", "Game folder", True, "package"),
+        ]
+        for stage in ("stock", "patched"):
+            if stage == "patched":
+                subprocess.run(["git", "apply", "--no-index", HERE / "literal-launcher-paths.patch"],
+                               cwd=source, check=True)
+                cases.append(("both-brackets-configure", "Larp [1]", "遊戲 [1]", False, None))
+            for label, package_name, game_name, bomless, failure in cases:
+                folder = root / stage / label
+                folder.mkdir(parents=True)
+                print(f"{stage} {label}", flush=True)
+                run_case(folder, source, package_name, game_name, bomless,
+                         failure if stage == "stock" else None, with_override=label != "package-brackets")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

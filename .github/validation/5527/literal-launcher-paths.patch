@@ -1,0 +1,44 @@
+--- a/bin/configure.ps1
++++ b/bin/configure.ps1
+@@ -11,9 +11,9 @@
+ $GameDir = $GameDir.Trim().Trim('"')
+-if (-not (Test-Path (Join-Path $GameDir 'game_scarlett_master.exe'))) {
++if (-not (Test-Path -LiteralPath (Join-Path $GameDir 'game_scarlett_master.exe'))) {
+     throw "no game_scarlett_master.exe in $GameDir"
+ }
+-$GameDir = (Resolve-Path $GameDir).Path
++$GameDir = (Resolve-Path -LiteralPath $GameDir).Path
+
+ $file = Join-Path $here 'game-dir.txt'
+-$GameDir | Set-Content -Encoding utf8 $file
++$GameDir | Set-Content -Encoding utf8 -LiteralPath $file
+ Write-Host "game folder: $GameDir"
+--- a/bin/launch.ps1
++++ b/bin/launch.ps1
+@@ -14,6 +14,6 @@
+ $gameFile = Join-Path $here 'game-dir.txt'
+-if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
+-$gameDir = (Get-Content $gameFile -TotalCount 1).Trim()
++if (-not (Test-Path -LiteralPath $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
++$gameDir = (Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1).Trim()
+ $title = Join-Path $gameDir 'game_scarlett_master.exe'
+-if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
++if (-not (Test-Path -LiteralPath $title)) { throw "no game at ${title}: run configure.cmd again" }
+
+@@ -22,4 +22,4 @@
+ $opt = @{ frame_rate = '60'; stream_budget = 'default' }
+-if (Test-Path $ini) {
+-    foreach ($line in Get-Content $ini) {
++if (Test-Path -LiteralPath $ini) {
++    foreach ($line in Get-Content -LiteralPath $ini) {
+         $t = ($line -replace '[;#].*$', '').Trim()
+@@ -56,3 +56,3 @@
+ $log = Join-Path $logs 'play.log'
+-Set-Location $here
++Set-Location -LiteralPath $here
+
+@@ -111,3 +111,3 @@
+ $p.WaitForExit()
+-Get-Content "$log.err" | Add-Content $log
++Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log
+ Remove-Item -LiteralPath "$log.err"
