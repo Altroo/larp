@@ -139,7 +139,11 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
-    ZipLogs,
+    ZipLogs {
+        /// The active play log when the launcher writes it outside the package.
+        #[arg(long)]
+        play_log: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -257,7 +261,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
-        Command::ZipLogs => ziplogs::run(),
+        Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()

@@ -57,13 +57,15 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Adds the file at `path`, decoded ([`decode_text`]) and redacted
-/// ([`sanitize_text`]), to `entries` as `zip_name`; a file that cannot be
-/// read is left out.
+/// Decode and redact a text entry before it enters the archive.
+fn text_entry(zip_name: String, path: &Path) -> std::io::Result<(String, Vec<u8>)> {
+    let bytes = fs::read(path)?;
+    Ok((zip_name, sanitize_text(&decode_text(&bytes)).into_bytes()))
+}
+
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
-    if let Ok(bytes) = fs::read(path) {
-        let clean = sanitize_text(&decode_text(&bytes));
-        entries.push((zip_name, clean.into_bytes()));
+    if let Ok(entry) = text_entry(zip_name, path) {
+        entries.push(entry);
     }
 }
 
@@ -171,14 +173,15 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-pub fn run() -> Result<()> {
-    let exe = std::env::current_exe().context("locating larp.exe")?;
-    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let root = bin_dir.parent().unwrap_or(bin_dir);
-
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
+fn collect_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path, play_log: Option<&Path>) -> Result<()> {
+    let selected = if let Some(path) = play_log {
+        anyhow::ensure!(path.is_file(), "play log is not a regular file: {}", path.display());
+        entries.push(text_entry("launcher/play.log".into(), path)
+            .with_context(|| format!("reading the launcher play log {}", path.display()))?);
+        Some(path.canonicalize()?)
+    } else {
+        None
+    };
     // 1. logs\*.log beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
         if let Ok(rd) = fs::read_dir(&dir) {
@@ -186,12 +189,26 @@ pub fn run() -> Result<()> {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_file(format!("logs/{name}"), &p);
+                        if selected.as_ref().is_some_and(|active| p.canonicalize().is_ok_and(|file| file == *active)) {
+                            continue;
+                        }
+                        add_text_file(entries, format!("logs/{name}"), &p);
                     }
                 }
             }
         }
     }
+    Ok(())
+}
+
+pub fn run(play_log: Option<&Path>) -> Result<()> {
+    let exe = std::env::current_exe().context("locating larp.exe")?;
+    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let root = bin_dir.parent().unwrap_or(bin_dir);
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    collect_logs(&mut entries, root, bin_dir, play_log)?;
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini
     let options = root.join("options.ini");
@@ -248,6 +265,34 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod encoding_tests {
     use super::{add_text_file, decode_text};
+
+    #[test]
+    fn launcher_log_outside_the_package_is_collected_once_without_its_neighbors() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("larp-zip-external-{}", std::process::id()));
+        let logs = root.join("logs");
+        let external = root.join("external logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let active = external.join("custom run.txt");
+        fs::write(&active, b"\xff\xfeO\0K\0").unwrap();
+        fs::write(external.join("unrelated.log"), "other application").unwrap();
+        let packaged = logs.join("play.log");
+        fs::write(&packaged, "packaged").unwrap();
+        let collect = |path| {
+            let mut entries = Vec::new();
+            super::collect_logs(&mut entries, &root, &root.join("bin"), path).unwrap();
+            entries.sort();
+            entries
+        };
+        assert_eq!(collect(Some(active.as_path())), vec![
+            ("launcher/play.log".to_owned(), b"OK".to_vec()),
+            ("logs/play.log".to_owned(), b"packaged".to_vec()),
+        ]);
+        assert_eq!(collect(Some(packaged.as_path())), vec![("launcher/play.log".to_owned(), b"packaged".to_vec())]);
+        assert_eq!(collect(None), vec![("logs/play.log".to_owned(), b"packaged".to_vec())]);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into
     /// the zip, decoded, with the profile path in it redacted. It was left
