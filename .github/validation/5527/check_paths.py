@@ -12,6 +12,12 @@ HERE = Path(__file__).resolve().parent
 RELEASE_SHA256 = "01b9da7003c82354dee938b3edbec9ad6e1632c2f68120f7875560330609f07c"
 
 
+def extract_launch_files(archive, package):
+    with zipfile.ZipFile(archive) as zipped:
+        for name in ("bin/configure.ps1", "bin/launch.ps1", "user.example.env"):
+            (package / name).write_bytes(zipped.read("Larp/" + name))
+
+
 def invoke(script, *arguments, **kwargs):
     return subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
@@ -51,6 +57,8 @@ def run_case(folder, source, package_name, game_name, selector_encoding, expecte
                 return
             raise RuntimeError(result.stdout.decode("ascii", "backslashreplace"))
         assert selector.read_text("utf-8-sig").strip() == str(game)
+        if folder.parent.name == "patched":
+            assert selector.read_bytes().splitlines()[0] == str(game).encode("utf-8")
 
     (package / "options.ini").write_text("frame_rate=40\nstream_budget=1729\n", "ascii")
     log_name = "custom.log" if with_override else "play.log"
@@ -118,9 +126,7 @@ def main(archive):
         source = root / "source"
         binary_dir = source / "bin"
         binary_dir.mkdir(parents=True)
-        with zipfile.ZipFile(archive) as zipped:
-            for name in ("configure.ps1", "launch.ps1"):
-                (binary_dir / name).write_bytes(zipped.read("Larp/bin/" + name))
+        extract_launch_files(archive, source)
         csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         subprocess.run([csc, "/nologo", "/out:" + str(binary_dir / "larp.exe"),
                         HERE / "LauncherProbe.cs"], check=True)

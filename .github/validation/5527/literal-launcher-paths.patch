@@ -1,6 +1,6 @@
 --- a/bin/configure.ps1
 +++ b/bin/configure.ps1
-@@ -11,9 +11,9 @@
+@@ -11,9 +11,10 @@
  $GameDir = $GameDir.Trim().Trim('"')
 -if (-not (Test-Path (Join-Path $GameDir 'game_scarlett_master.exe'))) {
 +if (-not (Test-Path -LiteralPath (Join-Path $GameDir 'game_scarlett_master.exe'))) {
@@ -11,7 +11,8 @@
 
  $file = Join-Path $here 'game-dir.txt'
 -$GameDir | Set-Content -Encoding utf8 $file
-+$GameDir | Set-Content -Encoding utf8 -LiteralPath $file
++# The batch launchers read this path with set /p under code page 65001.
++[IO.File]::WriteAllText($file, $GameDir + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
  Write-Host "game folder: $GameDir"
 --- a/bin/launch.ps1
 +++ b/bin/launch.ps1
@@ -48,7 +49,28 @@
 -Set-Location $here
 +Set-Location -LiteralPath $here
 
-@@ -107,9 +117,39 @@
+@@ -88,2 +98,5 @@
+     Write-Host "user.ps1: $userPs1"
++    # Give the script the cap selected by options.ini and then user.env.
++    $frameBeforeScript = $env:LARP_FRAME_RATE
++    $opt['frame_rate'] = $frameBeforeScript
+     try {
+@@ -95,2 +108,10 @@
+     Set-Location -LiteralPath $here
++    # A direct environment change in the script wins over a table change.
++    if ($env:LARP_FRAME_RATE -ceq $frameBeforeScript -and $opt['frame_rate'] -ne $frameBeforeScript) {
++        if ($opt['frame_rate'] -in '30', '40', '60') {
++            $env:LARP_FRAME_RATE = $opt['frame_rate']
++        } else {
++            Write-Warning 'user.ps1: frame_rate must be 30, 40 or 60. Keeping the previous cap.'
++        }
++    }
+ }
+@@ -105,11 +126,42 @@
+ Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
+-Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget'])"
++$frameText = if ($env:LARP_FRAME_RATE) { "$env:LARP_FRAME_RATE frames a second" } else { 'frame rate unset' }
++Write-Host "options.ini: $frameText, stream budget $($opt['stream_budget'])"
  Write-Host "log:  $log"
 -$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
 -    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -95,3 +117,11 @@
 -exit $p.ExitCode
 +Write-Host "exit $exitCode"
 +exit $exitCode
+--- a/user.example.env
++++ b/user.example.env
+@@ -1,3 +1,4 @@
+ # Your own launch variables, without PowerShell. COPY this file to user.env (same folder, beside options.ini)
+-# and edit the copy. One NAME=value on a line, taken as written; a line that starts with # does nothing.
++# and edit the copy. One NAME=value per line. Put comments on their own lines starting with # or ;.
++# Inside a value, # and ; are literal characters, including in folder names.
+ # NAME= with nothing after it takes a variable away.

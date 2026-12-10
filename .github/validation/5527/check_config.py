@@ -4,9 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import zipfile
 
-from check_paths import HERE, RELEASE_SHA256, invoke
+from check_paths import HERE, RELEASE_SHA256, extract_launch_files, invoke
 
 
 def main(archive):
@@ -25,8 +24,7 @@ def main(archive):
         binary = package / "bin"
         binary.mkdir(parents=True)
         script = binary / "launch.ps1"
-        with zipfile.ZipFile(archive) as zipped:
-            script.write_bytes(zipped.read("Larp/bin/launch.ps1"))
+        extract_launch_files(archive, package)
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         subprocess.run([compiler, "/nologo", "/out:" + str(binary / "larp.exe"),
                         HERE / "LauncherProbe.cs"], check=True)
@@ -44,7 +42,7 @@ def main(archive):
                     file.write_text(content + "\n", encoding="ascii")
                 else:
                     file.unlink(missing_ok=True)
-            output = root / (label + ".txt")
+            output = root / (stage + "-" + label + ".txt")
             run = invoke(script, "-SeriesS", env={
                 **os.environ, "PROBE_RESULT": str(output), "PROBE_OVERRIDE": "",
                 "PROBE_LIVE_LOG": "", "PROBE_LOCK_LOG": "",
@@ -56,21 +54,35 @@ def main(archive):
                         str(package / "cache"), str(package / "data"), value]
             observed = output.read_text(encoding="utf-8-sig").splitlines()
             assert observed == expected, (label, observed, expected)
-            assert f"options.ini: {displayed} frames a second, stream budget {budget}" in console, console
-            print(f"PASS {label}: child frame={frame}, banner frame={displayed}, "
+            banner = f"{displayed} frames a second" if displayed else "frame rate unset"
+            assert f"options.ini: {banner}, stream budget {budget}" in console, console
+            print(f"PASS {stage}/{label}: child frame={frame}, banner frame={displayed}, "
                   f"--stream-budget {budget}, observed value={value!r}", flush=True)
 
         observe_hdr = "$env:PROBE_OVERRIDE = $env:LARP_HDR"
-        check("baseline")
-        check("inline-hash", "LARP_HDR=1 # HDR", observe_hdr, value="1 # HDR")
-        check("inline-semicolon", "LARP_HDR=1 ; HDR", observe_hdr, value="1 ; HDR")
-        check("whole-line-comments", "LARP_HDR=1\n  # LARP_HDR=2\n ; LARP_HDR=3", observe_hdr, value="1")
-        check("quoted-path", r'PROBE_OVERRIDE="D:\Scenes#1;extra"', value=r"D:\Scenes#1;extra")
-        check("ps-option-table", ps_file="$opt['frame_rate']='60'\n$opt['stream_budget']='3000'",
-              displayed="60", budget="3000")
-        check("env-frame", env_file="LARP_FRAME_RATE=60", frame="60")
-        check("ps-frame-after-env", env_file="LARP_FRAME_RATE=60",
-              ps_file="$env:LARP_FRAME_RATE='30'", frame="30")
+        for stage in ("stock", "patched"):
+            patched = stage == "patched"
+            if patched:
+                subprocess.run(["git", "apply", "--no-index", HERE / "literal-launcher-paths.patch"],
+                               cwd=package, check=True)
+            check("baseline")
+            check("inline-hash", "LARP_HDR=1 # HDR", observe_hdr, value="1 # HDR")
+            check("inline-semicolon", "LARP_HDR=1 ; HDR", observe_hdr, value="1 ; HDR")
+            check("whole-line-comments", "LARP_HDR=1\n  # LARP_HDR=2\n ; LARP_HDR=3", observe_hdr, value="1")
+            check("quoted-path", r'PROBE_OVERRIDE="D:\Scenes#1;extra"', value=r"D:\Scenes#1;extra")
+            check("ps-option-table", ps_file="$opt['frame_rate']='60'\n$opt['stream_budget']='3000'",
+                  frame="60" if patched else "40", displayed="60", budget="3000")
+            check("env-frame", env_file="LARP_FRAME_RATE=60", frame="60", displayed="60" if patched else "40")
+            check("ps-frame-after-env", env_file="LARP_FRAME_RATE=60", ps_file="$env:LARP_FRAME_RATE='30'",
+                  frame="30", displayed="30" if patched else "40")
+            if patched:
+                check("opt-after-env", "LARP_FRAME_RATE=60", "$opt['frame_rate']=40")
+                check("direct-after-opt", ps_file="$opt['frame_rate']='60'\n$env:LARP_FRAME_RATE='30'",
+                      frame="30", displayed="30")
+                check("invalid-opt", "LARP_FRAME_RATE=60", "$opt['frame_rate']='45'", frame="60", displayed="60")
+                check("cleared-env", env_file="LARP_FRAME_RATE=", frame="", displayed="")
+                check("cleared-ps", ps_file="$opt['frame_rate']='60'\nRemove-Item Env:LARP_FRAME_RATE",
+                      frame="", displayed="")
 
 
 if __name__ == "__main__":

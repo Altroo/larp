@@ -1,7 +1,7 @@
-name: Packaged launcher config
+name: Packaged launcher paths and config
 on:
   push:
-    branches: [ci/5527-stock-config]
+    branches: [ci/5527-launcher-config-fix]
 
 permissions:
   contents: read
@@ -22,3 +22,5 @@ jobs:
           curl.exe --fail --location --retry 3 --output $archive 'https://github.com/larpcity/larp/releases/download/v1.3.1-rc.3/larp-v1.3.1-rc.3-windows-UPDATE.zip'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 .github/validation/5527/check_config.py $archive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 .github/validation/5527/check_paths.py $archive
