@@ -18684,6 +18684,12 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_NCDESTROY {
+        // The title can replace its startup window. Only its owner can use this placement.
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        windowed.take_if(|w| w.hwnd == hwnd as usize);
+        return false;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -18895,6 +18901,7 @@ mod alt_enter_tests {
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn record(borderless: bool) {
         GIVEN.store(if borderless { 2 } else { 1 }, Ordering::SeqCst);
@@ -18913,6 +18920,7 @@ mod alt_enter_tests {
     /// switch that could not be made, and nothing is called without one.
     #[test]
     fn the_key_switch_reports_the_resulting_mode() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let switched: fn(bool) = record;
         // Windowed -> borderless succeeded: `WINDOWED` keeps how it was.
         set_windowed(Some(a_window_before()));
@@ -18935,6 +18943,19 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    #[test]
+    fn destroying_the_borderless_window_discards_its_saved_placement() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let was = a_window_before();
+        let owner = was.hwnd;
+        set_windowed(Some(was));
+        // Destruction still has to reach the original window procedure in both cases.
+        assert!(!super::alt_enter((owner + 1) as _, super::WM_NCDESTROY, 0, 0));
+        assert!(WINDOWED.lock().unwrap().is_some());
+        assert!(!super::alt_enter(owner as _, super::WM_NCDESTROY, 0, 0));
+        assert!(WINDOWED.lock().unwrap().is_none());
     }
 }
 
