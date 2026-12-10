@@ -1,0 +1,54 @@
+name: Windows release retirement queue benchmark
+
+on:
+  push:
+    branches: [ci/4119-windows-retirement-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the published workload and record the environment
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 -o benchmark.zip https://github.com/user-attachments/files/36157218/retirement-queue-benchmark.zip
+          python .github/validation/4119/prepare.py benchmark.zip
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 -Vv > environment.txt
+          cargo +1.100.1 -V >> environment.txt
+          python -c 'import platform; print(platform.platform(), platform.machine())' >> environment.txt
+          powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" >> environment.txt
+          echo "image=$ImageOS version=$ImageVersion" >> environment.txt
+          git rev-parse HEAD >> environment.txt
+          git show 5b9448d6:apps/larp/src/main.rs | grep 'static HEAP: mimalloc::MiMalloc' >> environment.txt
+          cat environment.txt
+
+      - name: Build all three allocators with the checkout's release profile
+        run: |
+          cargo +1.100.1 build --locked --release -p larp --example retirement_system --example retirement_mimalloc --example retirement_moving
+
+      - name: Run two measured passes per allocator
+        run: |
+          set -euo pipefail
+          python .github/validation/4119/measure.py
+          cp environment.txt results/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retirement-queue-windows-release
+          path: results/
+          if-no-files-found: error
+          retention-days: 30
