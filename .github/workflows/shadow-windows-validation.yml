@@ -1,0 +1,53 @@
+name: CascadesAlphaCB Windows comparison
+
+on:
+  push:
+    branches: [ci/5601-shadow-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: bde23eb2c2be89d5c096cd911202d33435ebeca0
+      HEAD_SHA: f56092901a141e46842fe2877eef202dc64a7db7
+      D16_TEST: emit::buffer_tests::gpu::d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits
+      ROUTE_TEST: emit::by_hash::tiled_shadow_tests::cascades_alpha_pairs_on_nvidia_only
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Identify Windows renderer and toolchain
+        run: |
+          git log -1 --format='%H parents %P'
+          rustc -vV
+          powershell -NoProfile -Command 'Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion'
+      - name: Run the D16 GPU regression on the unmodified base
+        run: |
+          set -euo pipefail
+          git switch --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          cargo test --locked -p larp-shader --lib "$D16_TEST" -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/d16-base.log"
+          grep -F "test $D16_TEST ... ok" "$RUNNER_TEMP/d16-base.log"
+      - name: Run the D16 GPU regression on the unmodified PR head
+        run: |
+          set -euo pipefail
+          git switch --detach "$HEAD_SHA"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          cargo test --locked -p larp-shader --lib "$D16_TEST" -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/d16-head.log"
+          grep -F "test $D16_TEST ... ok" "$RUNNER_TEMP/d16-head.log"
+      - name: Run the shader suite and verify NVIDIA routing coverage
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          cargo test --locked -p larp-shader --lib 2>&1 | tee "$RUNNER_TEMP/shader-head.log"
+          grep -F "test $ROUTE_TEST ... ok" "$RUNNER_TEMP/shader-head.log"
