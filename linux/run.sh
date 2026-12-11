@@ -159,13 +159,11 @@ if [[ "$ZIP_LOGS" -eq 1 ]]; then
     printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$LARP_LINUX_LOG" >&2
   fi
   data_mount="$(larp_wine_dir_on_host "$LARP_DATA_DIR" "$WINEPREFIX")"
-  # zip-logs on main also reads diagnostic text from the pipeline cache.
+  # As in a normal launch, expose the cache so a pipeline directory named
+  # in settings.ini can be reached. The CLI selects its diagnostic text files.
   cache_mount="$(larp_wine_dir_on_host "$LARP_CACHE_DIR" "$WINEPREFIX")"
-  if [[ -n "$cache_mount" && -d "$cache_mount/pipelines" ]]; then
-    log_mount+=("$cache_mount/pipelines")
-  fi
   pipeline_mount="$(larp_wine_dir_on_host "${LARP_PIPELINE_CACHE_DIR:-}" "$WINEPREFIX")"
-  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$WINEPREFIX" "$data_mount" "$pipeline_mount" "${log_mount[@]}")"
+  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$LARP_LINUX_CACHE" "$WINEPREFIX" "$data_mount" "$cache_mount" "$pipeline_mount" "${log_mount[@]}")"
   if [[ -n "$PV_RW" ]]; then
     export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
   fi

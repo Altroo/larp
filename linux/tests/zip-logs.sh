@@ -43,16 +43,16 @@ export LARP_LINUX_LOG="$work/no-play.log" LARP_DATA_DIR='D:\existing title data'
 bash "$package/linux/run.sh" --zip-logs
 diff -u <(printf '%s\n' "$package/bin/larp.exe" zip-logs "$LARP_DATA_DIR" "$PROTONPATH") "$TRACE"
 test ! -e "$LARP_LINUX_LOG"
-test "$(cat "$TRACE.mounts")" = "$(larp_collect_pv_paths "$package" "$LARP_LINUX_DATA" "$WINEPREFIX")"
+test "$(cat "$TRACE.mounts")" = "$(larp_collect_pv_paths "$package" "$LARP_LINUX_DATA" "$LARP_LINUX_CACHE" "$WINEPREFIX")"
 
 if [[ "$work" == /mnt/* ]]; then
-  # Mount individual diagnostic folders without exposing the whole cache.
+  # The configured data may be inside the same cache mounted during gameplay.
   title_data="$LARP_LINUX_CACHE/custom title data"
   mkdir -p "$title_data"
   export LARP_DATA_DIR="$(larp_to_wine_path "$title_data")"
   bash "$package/linux/run.sh" --zip-logs
   mounts=":$(cat "$TRACE.mounts"):"
-  [[ "$mounts" == *":$title_data:"* && "$mounts" != *":$LARP_LINUX_CACHE:"* ]]
+  [[ "$mounts" == *":$title_data:"* && "$mounts" == *":$LARP_LINUX_CACHE:"* ]]
 
   # The launcher's default data child may itself be a link to another mount.
   export LARP_LINUX_DATA="$prefix/launcher"
@@ -68,10 +68,10 @@ if [[ "$work" == /mnt/* ]]; then
   ln -s "$LARP_LINUX_CACHE" "$WINEPREFIX/pfx/dosdevices/d:"
   bash "$package/linux/run.sh" --zip-logs
   mounts=":$(cat "$TRACE.mounts"):"
-  [[ "$mounts" == *":$title_data:"* && "$mounts" != *":$LARP_LINUX_CACHE:"* ]]
+  [[ "$mounts" == *":$title_data:"* && "$mounts" == *":$LARP_LINUX_CACHE:"* ]]
   export LARP_DATA_DIR='E:\custom title data'
   bash "$package/linux/run.sh" --zip-logs
-  test "$(cat "$TRACE.mounts")" = "$(larp_collect_pv_paths "$package" "$LARP_LINUX_DATA" "$WINEPREFIX")"
+  test "$(cat "$TRACE.mounts")" = "$(larp_collect_pv_paths "$package" "$LARP_LINUX_DATA" "$LARP_LINUX_CACHE" "$WINEPREFIX")"
 fi
 
 if [[ "$work" == /mnt/* ]]; then
@@ -80,8 +80,11 @@ if [[ "$work" == /mnt/* ]]; then
   export LARP_PIPELINE_CACHE_DIR=' "D:\custom pipelines" '
   bash "$package/linux/run.sh" --zip-logs
   mounts=":$(cat "$TRACE.mounts"):"
-  for path in "$title_data" "$LARP_LINUX_CACHE/pipelines" "$LARP_LINUX_CACHE/custom pipelines"; do
+  for path in "$title_data" "$LARP_LINUX_CACHE" "$LARP_LINUX_CACHE/custom pipelines"; do
     [[ "$mounts" == *":$path:"* ]]
   done
-  [[ "$mounts" != *":$LARP_LINUX_CACHE:"* ]]
+  # A settings-only pipeline_cache_dir elsewhere under this cache is reachable too.
+  unset LARP_PIPELINE_CACHE_DIR
+  bash "$package/linux/run.sh" --zip-logs
+  [[ ":$(cat "$TRACE.mounts"):" == *":$LARP_LINUX_CACHE:"* ]]
 fi
