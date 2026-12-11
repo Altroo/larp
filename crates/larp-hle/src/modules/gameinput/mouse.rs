@@ -2815,6 +2815,9 @@ pub fn handle_window_message(
 
     let target = hwnd as usize;
     let is_destroy = matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY);
+    if is_destroy || message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATE && wparam & 0xffff == 0) {
+        crate::mapmouse::cancel_wheel(Some(target));
+    }
     let cleared_raw_target = if is_destroy {
         let _ = GAME_HWND.compare_exchange(target, 0, Ordering::Relaxed, Ordering::Relaxed);
         if target == 0 || owns_pad_cursor_lock(target) {
@@ -2862,6 +2865,15 @@ pub fn handle_window_message(
             }
         }
         _ => {}
+    }
+
+    // An explicit map wheel also works while a controller owns input. Route
+    // it before either controller path can skip the normal mouse handler.
+    if message == wm::WM_MOUSEWHEEL && crate::mapmouse::wheel_only() && crate::mapmouse::is_map_active() {
+        if !hwnd.is_null() && unsafe { wm::GetForegroundWindow() } == hwnd {
+            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+        }
+        return false;
     }
 
     let is_repeat = message == wm::WM_KEYDOWN && (lparam & (1 << 30)) != 0;
@@ -3714,12 +3726,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             buttons |= bit;
         }
     }
-    if map.left_trigger {
-        left_trigger = 1.0;
-    }
-    if map.right_trigger {
-        right_trigger = 1.0;
-    }
+    map.apply_triggers(&mut left_trigger, &mut right_trigger);
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.

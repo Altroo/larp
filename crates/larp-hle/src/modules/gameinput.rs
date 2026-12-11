@@ -421,10 +421,18 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
+fn mapped_input(keys: &[KeyState], map_keys: bool) -> PadState {
+    if map_keys && mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
+    let mut pad = if map_keys { keyboard_pad(keys) } else { PadState::default() };
+    if crate::mapmouse::wheel_only() {
+        crate::mapmouse::pad().apply_triggers(&mut pad.left_trigger, &mut pad.right_trigger);
+    }
+    pad
+}
+
+fn keyboard_pad(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -1038,6 +1046,7 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
+            crate::mapmouse::cancel_wheel(None);
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
@@ -1048,7 +1057,7 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if blocked { PadState::default() } else { mapped_input(&keys, mapped) };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {

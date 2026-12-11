@@ -1,6 +1,6 @@
 //! The mouse on the title's world map (build 1.0.2.1; RVAs from the
-//! preferred base `0x140000000`), with mouse and keyboard on (not
-//! `LARP_CONTROLS=pad`; `LARP_MAP_MOUSE=0` turns this part off).
+//! preferred base `0x140000000`). Full mouse input uses mouse and keyboard;
+//! `LARP_MAP_MOUSE=wheel` also works with a controller, and `0` turns it off.
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs` and
 //! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
@@ -49,6 +49,17 @@ pub(crate) struct MapPad {
     pub right_shoulder: bool,
     pub left_trigger: bool,
     pub right_trigger: bool,
+}
+
+impl MapPad {
+    pub(crate) fn apply_triggers(self, left: &mut f32, right: &mut f32) {
+        if self.left_trigger {
+            *left = 1.0;
+        }
+        if self.right_trigger {
+            *right = 1.0;
+        }
+    }
 }
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -125,11 +136,21 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
     }
 }
 
+impl MapMouse {
+    fn enabled(self, mnk_enabled: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Wheel => true,
+            Self::Full => mnk_enabled,
+        }
+    }
+}
+
 static MODE: LazyLock<MapMouse> =
     LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
 /// Whether mouse cursor/clicks/drag/wheel drive the world map.
 static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
+    LazyLock::new(|| MODE.enabled(crate::modules::gameinput::mouse::mnk_enabled()));
 /// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
 /// on map, or PlayStation capacitive touchpad map pan/pinch-zoom).
 static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
@@ -142,7 +163,7 @@ const TOUCHPAD_MAP_PX: f32 = 1280.0;
 /// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
-    *ON && *MODE == MapMouse::Wheel
+    *MODE == MapMouse::Wheel
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
@@ -735,6 +756,7 @@ struct Ui {
     swallow_mmb: bool,
     swallow_rmb: bool,
     pulses: Vec<Pulse>,
+    wheel_window: Option<usize>,
 }
 
 impl Ui {
@@ -747,6 +769,24 @@ impl Ui {
             swallow_mmb: false,
             swallow_rmb: false,
             pulses: Vec::new(),
+            wheel_window: None,
+        }
+    }
+
+    fn queue_wheel(&mut self, window: usize, delta: i32, now: u64) {
+        if let Some(press) = wheel_press(delta) {
+            if self.wheel_window != Some(window) {
+                self.pulses.clear();
+                self.wheel_window = Some(window);
+            }
+            self.push(press, now);
+        }
+    }
+
+    fn cancel_wheel(&mut self, window: Option<usize>) {
+        if self.wheel_window.is_some() && (window.is_none() || self.wheel_window == window) {
+            self.pulses.clear();
+            self.wheel_window = None;
         }
     }
 
@@ -959,15 +999,17 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         },
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
-            let wheel_only = *MODE == MapMouse::Wheel;
-            if !wheel_only {
-                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            if wheel_only() {
+                if !larp_gpu::pipeline::holding_input() {
+                    ui.queue_wheel(hwnd as usize, delta, now);
+                }
+                return;
             }
-            if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
+            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            if ZOOM_OK.load(Ordering::Relaxed) {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
             } else if let Some(press) = wheel_press(delta) {
-                // No zoom call, or no cursor to zoom around (wheel only): the
-                // triggers zoom.
+                // Without the zoom call, use the triggers.
                 ui.push(press, now);
             }
         }
@@ -993,12 +1035,21 @@ fn wheel_press(delta: i32) -> Option<Press> {
     }
 }
 
+/// Cancel an explicit wheel pulse for its window, or for any window when input is blocked.
+pub(crate) fn cancel_wheel(window: Option<usize>) {
+    if wheel_only() {
+        lock(&UI).cancel_wheel(window);
+    }
+}
+
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
-    let mut ui = lock(&UI);
-    let on_map = ui.on_map;
-    *ui = Ui::new();
-    ui.on_map = on_map;
+    if !wheel_only() {
+        let mut ui = lock(&UI);
+        let on_map = ui.on_map;
+        *ui = Ui::new();
+        ui.on_map = on_map;
+    }
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
 }
@@ -1020,25 +1071,31 @@ pub(crate) fn clear_cursor_active() {
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
-    *lock(&UI) = Ui::new();
+    // An explicit wheel turn belongs to the controller even as it acquires the cursor.
+    if !wheel_only() {
+        *lock(&UI) = Ui::new();
+    }
 }
 
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
-    let mut pad = MapPad::default();
     if !*ON || BASE.load(Ordering::Relaxed) == 0 {
-        return pad;
+        return MapPad::default();
     }
     let mut ui = lock(&UI);
     if !ui.sync(is_map_active()) {
-        return pad;
+        return MapPad::default();
     }
-    let now = now_us();
-    ui.pulses.retain(|p| {
+    sample_pulses(&mut ui.pulses, now_us())
+}
+
+fn sample_pulses(pulses: &mut Vec<Pulse>, now: u64) -> MapPad {
+    let mut pad = MapPad::default();
+    pulses.retain(|p| {
         let age = now.saturating_sub(p.start_us);
         age < PULSE_MAX_US && (age < PULSE_MIN_US || p.polls < PULSE_MIN_POLLS)
     });
-    for p in &mut ui.pulses {
+    for p in pulses {
         p.polls += 1;
         match p.press {
             Press::A => pad.a = true,
@@ -1162,6 +1219,32 @@ mod tests {
         assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
         assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
         assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn explicit_map_wheel_works_without_mouse_and_keyboard() {
+        for mnk_enabled in [false, true] {
+            assert!(map_mouse(Some(" wheel ")).enabled(mnk_enabled));
+            assert!(!map_mouse(Some("0")).enabled(mnk_enabled));
+            assert_eq!(map_mouse(None).enabled(mnk_enabled), mnk_enabled);
+        }
+    }
+
+    #[test]
+    fn controller_map_wheel_preserves_other_trigger_and_cancels_on_input_loss() {
+        let mut ui = Ui::new();
+        ui.queue_wheel(10, 120, 100);
+        ui.cancel_wheel(Some(11));
+        let (mut left, mut right) = (0.25, 0.0);
+        sample_pulses(&mut ui.pulses, 101).apply_triggers(&mut left, &mut right);
+        assert_eq!((left, right), (0.25, 1.0));
+        ui.cancel_wheel(Some(10));
+        assert_eq!(sample_pulses(&mut ui.pulses, 102), MapPad::default());
+
+        ui.queue_wheel(10, -120, 103);
+        assert!(sample_pulses(&mut ui.pulses, 104).left_trigger);
+        ui.cancel_wheel(None);
+        assert_eq!(sample_pulses(&mut ui.pulses, 105), MapPad::default());
     }
 
     #[test]

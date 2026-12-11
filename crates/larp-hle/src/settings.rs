@@ -182,6 +182,9 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    if open {
+        crate::mapmouse::cancel_wheel(None);
+    }
     crate::modules::gameinput::mouse::request_cursor_sync();
 }
 
