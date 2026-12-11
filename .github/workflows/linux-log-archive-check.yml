@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE_SHA: c7c5cb2b65b868a2204e890715df86f40104d40f
+  SOURCE_SHA: 4ee7bfcbe82082a449869aec1b519ae0671c2eb0
 jobs:
   launcher:
     if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
