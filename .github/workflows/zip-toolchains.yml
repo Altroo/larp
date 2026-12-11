@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 98945363f44ad827d6deaf5347c38b0f8f602db1
+          ref: 4ee7bfcbe82082a449869aec1b519ae0671c2eb0
           persist-credentials: false
       - name: Test the CLI on Rust 1.100
         shell: pwsh
@@ -24,7 +24,7 @@ jobs:
           ABI: ${{ matrix.abi }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -ne '98945363f44ad827d6deaf5347c38b0f8f602db1') { throw 'Checkout mismatch' }
+          if ((git rev-parse HEAD) -ne '4ee7bfcbe82082a449869aec1b519ae0671c2eb0') { throw 'Checkout mismatch' }
           $toolchain = "1.100.0-x86_64-pc-windows-$env:ABI"
           rustup toolchain install $toolchain --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
