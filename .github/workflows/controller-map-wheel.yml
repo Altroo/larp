@@ -1,0 +1,60 @@
+name: Controller map wheel validation
+on:
+  push:
+    branches: [ci/2491-wheel-verify]
+permissions:
+  contents: read
+jobs:
+  wheel-tests:
+    if: github.repository == 'Altroo/larp' && github.actor == 'Altroo'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [msvc, gnu]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b057a963b1da184ea77c32b49d8d34188964c78b
+          persist-credentials: false
+      - name: Test the map wheel and HLE on Windows
+        shell: pwsh
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne 'b057a963b1da184ea77c32b49d8d34188964c78b') { throw 'Checkout mismatch' }
+          $toolchain = "1.100.0-x86_64-pc-windows-$env:ABI"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:ABI -eq 'msvc') {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          } else {
+            $bin = @('C:\msys64\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\mingw64\bin') | Where-Object { (Test-Path "$_\g++.exe") -and (Test-Path "$_\libstdc++-6.dll") } | Select-Object -First 1
+            if (-not $bin) { throw 'Missing MinGW C++ runtime' }
+            $env:PATH = "$bin;$env:PATH"
+            $env:CC = "$bin\gcc.exe"
+            $env:CXX = "$bin\g++.exe"
+            $env:RUSTFLAGS = '-C link-arg=-luuid'
+            where.exe gcc
+          }
+          rustup run $toolchain rustc -Vv
+          foreach ($test in @('mapmouse::tests::explicit_map_wheel_works_without_mouse_and_keyboard', 'mapmouse::tests::controller_map_wheel_preserves_other_trigger_and_cancels_on_input_loss')) {
+            $output = rustup run $toolchain cargo test --locked -p larp-hle --lib $test -- --exact 2>&1
+            $code = $LASTEXITCODE
+            $output
+            if ($code -ne 0 -or !(($output -join "`n").Contains('test result: ok. 1 passed'))) { throw "Focused test did not pass: $test" }
+          }
+          rustup run $toolchain cargo test --locked -p larp-hle --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:ABI -eq 'msvc') {
+            rustup run $toolchain cargo test --locked --workspace
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            rustup run $toolchain cargo check --locked --workspace --features diagnostics
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            rustup run $toolchain cargo build --locked --release -p larp
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
