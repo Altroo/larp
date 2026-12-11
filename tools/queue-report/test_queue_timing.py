@@ -14,6 +14,26 @@ def histogram(n, draws, submits):
             f"draws and dispatches recorded: {draws}; ExecuteCommandLists begun: {submits}")
 
 
+# A report as Windows PowerShell 5.1 wrote it through `2>&1 | Tee-Object`, ANSI codes included: a Python
+# stand-in for larp.exe printed it, the console was 120 columns wide, and the block's command line is replaced.
+WRAPPED_REPORT = [
+    "\x1b[2m2026-01-01T12:00:00\x1b[0m  INFO framewaits: the title's frame by the millisecond after its present ",
+    '(LARP_CARD_TIMES), per frame over 2 frames, from the first millisecond on (the 48th has all that came later): draws ',
+    'and dispatches recorded: 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ',
+    '3; ExecuteCommandLists begun: 0.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 ',
+    '0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.1',
+]
+DECORATED_FIRST = "python.exe : 2026-01-01T11:59:59  INFO larp: build dev, console series-x"
+ERROR_BLOCK = [
+    'At line:1 char:118',
+    "+ ... LARP_ROOT 'bin\\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 ...",
+    '+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+    '    + CategoryInfo          : NotSpecified: (2026-01-01T11:5...onsole series-x:String) [], RemoteException',
+    '    + FullyQualifiedErrorId : NativeCommandError',
+    ' ',
+]
+
+
 class QueueTests(unittest.TestCase):
     def test_weighted_tail_and_truncated_bins(self):
         tail = "1 " + "0 " * 46 + "3"
@@ -75,6 +95,66 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize([histogram(2, "1 " * 49, "0")], "2026", "2027")
 
+    def test_wrapped_report_is_rejoined(self):
+        result = summarize(WRAPPED_REPORT, "2026-01-01T00:00:00", "2026-01-02T00:00:00")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["approx_pct_records_from_ms_47"], 75)
+        self.assertEqual(result["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_cli_reads_a_wrapped_utf16_log(self):
+        text = "\r\n".join([DECORATED_FIRST] + ERROR_BLOCK + WRAPPED_REPORT) + "\r\n"
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+            result = subprocess.run(
+                [sys.executable, queue_timing.__file__, log, "2026-01-01T00:00:00", "2026-01-02T00:00:00"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads(result.stdout)
+            self.assertEqual(summary["histogram_frames"], 2)
+            self.assertEqual(summary["approx_pct_records_from_ms_47"], 75)
+            self.assertEqual(summary["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_short_line_is_not_joined(self):
+        lines = [
+            "2026-01-01T12:00:00  INFO larp: build",
+            "framewaits: per frame over 2 frames, draws and dispatches recorded: 1",
+        ]
+        self.assertEqual(list(queue_timing.unwrap(lines)), lines)
+
+    def test_complete_report_followed_by_a_backtrace_line(self):
+        tail = "1 " + "0 " * 46 + "3"
+        lines = [histogram(2, tail, tail), '  File "run.py", line 1, in <module>']
+        result = summarize(lines, "2026", "2027")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["approx_pct_submits_from_ms_47"], 75)
+
+    def test_a_line_glued_to_the_last_bin_ends_the_report(self):
+        # A panic message follows the report at once: its first word lands on the last bin, with no space.
+        result = summarize(WRAPPED_REPORT + ["thread 'main' panicked at src/main.rs:1:1:"], "2026", "2027")
+        self.assertEqual(result["submits_per_frame"], 0.6)
+        self.assertEqual(result["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_a_number_split_by_the_break_still_sums(self):
+        # The break falls inside the first execute bin: "0." ends one line and "5" starts the next.
+        whole = "".join(WRAPPED_REPORT[1:])
+        at = whole.index("begun: 0.") + len("begun: 0.")
+        pieces = [WRAPPED_REPORT[0], whole[:at], whole[at:]]
+        self.assertGreaterEqual(len(pieces[1]), 79)
+        result = summarize(pieces, "2026", "2027")
+        self.assertEqual(result["submits_per_frame"], 0.6)
+
+    def test_a_word_inside_the_last_physical_line_is_still_an_error(self):
+        # The word follows a number in the joined line, not the break itself, so it cannot end the report.
+        lines = [*WRAPPED_REPORT[:-1], "0.0 x " + WRAPPED_REPORT[-1]]
+        with self.assertRaises(ValueError):
+            summarize(lines, "2026", "2027")
+
+    def test_a_word_inside_a_histogram_is_still_an_error(self):
+        with self.assertRaises(ValueError):
+            summarize([histogram(2, "1 2 x", "0")], "2026", "2027")
+
     def test_cli_reads_a_log_whatever_its_byte_order_mark(self):
         # The launchers log through Windows PowerShell's Tee-Object, which writes UTF-16 LE with a mark.
         tail = "1 " + "0 " * 46 + "3"
@@ -97,6 +177,31 @@ class QueueTests(unittest.TestCase):
                 summary = json.loads(result.stdout)
                 self.assertEqual(summary["histogram_frames"], 2)
                 self.assertEqual(summary["approx_pct_submits_from_ms_47"], 75)
+
+    def test_a_bound_that_is_not_a_utc_time_is_refused(self):
+        # Compared as text these select the wrong lines and still print a count; frame_report refuses them.
+        for text in ("09:00:00Z", "2026-01-01 09:00", "2026-1-1", "yesterday"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    summarize([histogram(2, "1", "1")], text, "2026-01-02")
+
+    def test_a_prefix_of_a_utc_time_is_still_compared_as_written(self):
+        lines = [histogram(2, "1", "1")]  # at 12:00:00
+        for prefix in ("2026", "2026-01", "2026-01-01", "2026-01-01T12", "2026-01-01T12:00:00"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(summarize(lines, prefix, "2026-01-02")["histogram_frames"], 2)
+
+    def test_cli_names_a_bound_it_cannot_compare(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_text(histogram(2, "1", "1") + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, queue_timing.__file__, log, "09:00:00Z", "2027"],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("not a UTC time or a prefix of one", result.stderr)
+        self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":
