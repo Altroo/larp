@@ -25,6 +25,7 @@ export WINEPREFIX="/mnt/larp-zip-test-prefix-$$" PRESSURE_VESSEL_FILESYSTEMS_RW=
 unset LARP_GAME_EXE LARP_DATA_DIR LARP_CACHE_DIR LARP_PIPELINE_CACHE_DIR
 printf 'original playback log\n' > "$LARP_LINUX_LOG"
 # Use the same conversion as the actual launch and check argument boundaries.
+# shellcheck source=linux/common.sh
 source "$linux_dir/common.sh"
 bash "$package/linux/run.sh" --zip-logs
 diff -u <(printf '%s\n' "$package/bin/larp.exe" zip-logs --play-log \
@@ -49,7 +50,7 @@ if [[ "$work" == /mnt/* ]]; then
   # The configured data may be inside the same cache mounted during gameplay.
   title_data="$LARP_LINUX_CACHE/custom title data"
   mkdir -p "$title_data"
-  export LARP_DATA_DIR="$(larp_to_wine_path "$title_data")"
+  LARP_DATA_DIR="$(larp_to_wine_path "$title_data")"
   bash "$package/linux/run.sh" --zip-logs
   mounts=":$(cat "$TRACE.mounts"):"
   [[ "$mounts" == *":$title_data:"* && "$mounts" == *":$LARP_LINUX_CACHE:"* ]]
@@ -76,7 +77,7 @@ fi
 
 if [[ "$work" == /mnt/* ]]; then
   mkdir -p "$LARP_LINUX_CACHE/pipelines" "$LARP_LINUX_CACHE/custom pipelines"
-  export LARP_DATA_DIR=' "D:\custom title data" ' LARP_CACHE_DIR='D:\'
+  export LARP_DATA_DIR=' "D:\custom title data" ' LARP_CACHE_DIR='D:/'
   export LARP_PIPELINE_CACHE_DIR=' "D:\custom pipelines" '
   bash "$package/linux/run.sh" --zip-logs
   mounts=":$(cat "$TRACE.mounts"):"
