@@ -34,10 +34,14 @@ fn packaged_executable_names_the_missing_built_shader() {
     for name in built.lines() {
         fs::copy(outputs.join(name), shaders.join(name)).unwrap();
     }
-    let run = || {
+    let mut names = built.lines();
+    let first = names.next().expect("a built replacement");
+    let second = names.next().expect("a second built replacement");
+    let run = |native: &str| {
         let output = Command::new(&exe)
             .current_dir(&package.0)
             .env("LARP_SHADER_REPLACE", &shaders)
+            .env("LARP_NATIVE_SHADERS", native)
             .env("LARP_LOG", "warn")
             .env("NO_COLOR", "1")
             .arg("translate")
@@ -49,25 +53,21 @@ fn packaged_executable_names_the_missing_built_shader() {
         log
     };
     let warning = "files built for this executable are missing";
-    let complete = run();
+    let complete = run("");
     assert!(!complete.contains(warning), "{complete}");
 
-    let removed = built
-        .lines()
-        .next()
-        .expect("at least one built replacement");
-    fs::remove_file(shaders.join(removed)).unwrap();
-    let incomplete = run();
-    let warnings: Vec<_> = incomplete
-        .lines()
-        .filter(|line| line.contains(warning))
-        .collect();
-    assert_eq!(warnings.len(), 1, "{incomplete}");
-    let missing_field = format!("missing={removed}");
-    assert!(
-        warnings[0]
-            .split_whitespace()
-            .any(|field| field == missing_field),
-        "{incomplete}"
-    );
+    let hash = first.split_once('.').unwrap().0;
+    let overridden = run(hash);
+    assert!(!overridden.contains(warning), "{overridden}");
+
+    fs::remove_file(shaders.join(first)).unwrap();
+    let one_missing = run(hash);
+    assert!(one_missing.contains(warning) && one_missing.contains(first), "{one_missing}");
+
+    fs::remove_file(shaders.join(second)).unwrap();
+    let two_missing = run("");
+    assert!(two_missing.contains(warning), "{two_missing}");
+    for name in [first, second] {
+        assert!(two_missing.contains(name), "{two_missing}");
+    }
 }
